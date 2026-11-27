@@ -97,7 +97,13 @@ export class FakeExplorer implements Explorer {
   }
 
   async fetchNeighbors(request: NeighborsRequest): Promise<NeighborsResponse> {
-    const { vertexId, excludedVertices, limit = 0 } = request;
+    const {
+      vertexId,
+      excludedVertices,
+      filterByVertexTypes,
+      limit = 0,
+    } = request;
+    const includedVertexTypes = new Set(filterByVertexTypes ?? []);
 
     // Find all neighbors connected to the given vertex
     const neighborVertices = toNodeMap([]);
@@ -122,10 +128,20 @@ export class FakeExplorer implements Explorer {
       }
 
       const neighbor = this.vertexMap.get(neighborId);
-      if (neighbor) {
-        neighborVertices.set(neighborId, neighbor);
-        neighborEdges.set(edge.id, edge);
+      if (!neighbor) {
+        continue;
       }
+
+      // Skip neighbors that do not match the requested vertex types
+      if (
+        includedVertexTypes.size > 0 &&
+        !neighbor.types.some(type => includedVertexTypes.has(type))
+      ) {
+        continue;
+      }
+
+      neighborVertices.set(neighborId, neighbor);
+      neighborEdges.set(edge.id, edge);
     }
 
     // Apply offset and limit

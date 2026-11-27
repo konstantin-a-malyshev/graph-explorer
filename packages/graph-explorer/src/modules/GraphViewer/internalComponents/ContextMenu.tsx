@@ -1,9 +1,3 @@
-import type {
-  ComponentPropsWithRef,
-  MouseEventHandler,
-  PropsWithChildren,
-} from "react";
-
 import { useSetAtom } from "jotai";
 import {
   CircleSlash2,
@@ -14,7 +8,6 @@ import {
   ZoomInIcon,
   ZoomOutIcon,
 } from "lucide-react";
-import { createContext, use } from "react";
 
 import { Divider, EdgeIcon, GraphIcon, StylingIcon } from "@/components";
 import { useGraphGlobalActions } from "@/components/Graph";
@@ -42,9 +35,15 @@ import {
 import { useDefaultNeighborExpansionLimit } from "@/hooks/useExpandNode";
 import { useOpenEdgeStyleDialog } from "@/modules/EdgesStyling";
 import { useOpenNodeStyleDialog } from "@/modules/NodesStyling";
-import { cn } from "@/utils";
 
 import { useGraphSelection } from "../useGraphSelection";
+import {
+  ContextMenuCloseProvider,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTitle,
+} from "./ContextMenuItems";
+import { ExpandNeighborsByTypeMenu } from "./ExpandNeighborsByTypeMenu";
 
 type ContextMenuProps = {
   affectedNodesIds: VertexId[];
@@ -66,7 +65,7 @@ export default function ContextMenu({
   });
 
   return (
-    <ContextMenuCloseContext.Provider value={onClose}>
+    <ContextMenuCloseProvider onClose={onClose}>
       {target.type === "single-vertex" && (
         <SingleVertexMenu vertexId={target.vertexId} />
       )}
@@ -86,7 +85,7 @@ export default function ContextMenu({
         />
       )}
       {target.type === "none" && <NoTargetMenu />}
-    </ContextMenuCloseContext.Provider>
+    </ContextMenuCloseProvider>
   );
 }
 
@@ -134,6 +133,7 @@ function SingleVertexMenu({ vertexId }: { vertexId: VertexId }) {
         <ExpandGraphIcon />
         Expand {t("node").toLowerCase()}
       </ContextMenuItem>
+      <ExpandNeighborsByTypeMenu vertexId={vertexId} />
       <ContextMenuItem onClick={handleRefresh}>
         <RefreshCwIcon />
         Refresh {t("node").toLowerCase()}
@@ -328,67 +328,5 @@ function NoTargetMenu() {
         Clear canvas
       </ContextMenuItem>
     </ContextMenuContent>
-  );
-}
-
-const ContextMenuCloseContext = createContext<(() => void) | undefined>(
-  undefined,
-);
-
-function useContextMenuClose() {
-  const value = use(ContextMenuCloseContext);
-  if (!value) {
-    throw new Error(
-      "useContextMenuClose must be used within a ContextMenu component",
-    );
-  }
-  return value;
-}
-
-function ContextMenuContent({ children }: PropsWithChildren) {
-  return (
-    <div className="bg-background-default rounded-lg p-1 shadow-lg">
-      {children}
-    </div>
-  );
-}
-
-function ContextMenuItem({
-  className,
-  onClick,
-  ...props
-}: ComponentPropsWithRef<"button"> & {
-  onClick: MouseEventHandler<HTMLDivElement>;
-}) {
-  const onClose = useContextMenuClose();
-  const handleClick: MouseEventHandler<HTMLButtonElement> = e => {
-    onClick?.(e);
-    onClose();
-  };
-
-  return (
-    <button
-      className={cn(
-        "text-text-primary [&_svg]:text-primary-dark hover:bg-background-secondary line-clamp-1 flex w-full flex-row items-center gap-3 rounded-sm px-3 py-2 hover:cursor-pointer [&_svg]:size-5",
-        className,
-      )}
-      onClick={handleClick}
-      {...props}
-    />
-  );
-}
-
-function ContextMenuTitle({
-  className,
-  ...props
-}: ComponentPropsWithRef<"div">) {
-  return (
-    <div
-      className={cn(
-        "text-text-primary [&_svg]:text-primary-dark line-clamp-1 flex flex-row items-center gap-3 rounded-sm px-3 py-2 font-bold [&_svg]:size-5",
-        className,
-      )}
-      {...props}
-    />
   );
 }
