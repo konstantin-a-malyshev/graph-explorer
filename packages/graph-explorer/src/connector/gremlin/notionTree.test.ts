@@ -2,7 +2,11 @@ import { describe, expect, test } from "vitest";
 
 import { createVertexId } from "@/core";
 
-import { notionGroupChildrenQuery, rootNotionGroupsQuery } from "./notionTree";
+import {
+  notionGroupChildrenQuery,
+  notionGroupReferencesQuery,
+  rootNotionGroupsQuery,
+} from "./notionTree";
 
 describe("rootNotionGroupsQuery", () => {
   test("finds notion groups whose caption contains the root marker", () => {
@@ -36,5 +40,16 @@ describe("notionGroupChildrenQuery", () => {
     const query = notionGroupChildrenQuery(createVertexId(42));
 
     expect(query).toContain("g.V(42L)");
+  });
+});
+
+describe("notionGroupReferencesQuery", () => {
+  test("follows outgoing refersTo edges to vertices of any label", () => {
+    const query = notionGroupReferencesQuery(createVertexId("group-1"));
+
+    expect(query).toContain('g.V("group-1")');
+    expect(query).toContain('.out("refersTo")');
+    expect(query).not.toContain(".hasLabel(");
+    expect(query).toContain(".dedup()");
   });
 });

@@ -3,6 +3,7 @@ import { useAtomValue } from "jotai";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
+  Link2Icon,
   ListTreeIcon,
   RefreshCwIcon,
 } from "lucide-react";
@@ -48,6 +49,8 @@ import { setTreeVertexDragData } from "./treeVertexDragData";
 type DraggedTreeVertex = {
   vertexId: VertexId;
   parentGroupId: VertexId | null;
+  /** References can be dropped on the graph, but never moved between groups. */
+  isReference: boolean;
 };
 
 /**
@@ -183,7 +186,7 @@ function useNotionTreeInteractions(): NotionTreeInteractions {
 
   const canDropOnGroup = (groupId: VertexId, groupAncestorIds: VertexId[]) => {
     const dragged = draggedRef.current;
-    if (dragged == null) {
+    if (dragged == null || dragged.isReference) {
       return false;
     }
     const isAlreadyInGroup = dragged.parentGroupId === groupId;
@@ -224,9 +227,15 @@ type TreeRowProps = {
   vertex: Vertex;
   /** Ids of the groups above this row, from the root down to its parent. */
   ancestorIds: VertexId[];
+  /**
+   * The parent group only refers to this vertex (`refersTo`) rather than
+   * containing it. Such rows are shown as links: they do not expand, accept
+   * drops, or move between groups, but can still be dropped on the graph.
+   */
+  isReference?: boolean;
 };
 
-function TreeRow({ vertex, ancestorIds }: TreeRowProps) {
+function TreeRow({ vertex, ancestorIds, isReference = false }: TreeRowProps) {
   const tree = useNotionTree();
   const { graphSelection, replaceGraphSelection } = useGraphSelection();
   const display = useDisplayVertexFromVertex(vertex);
@@ -235,13 +244,15 @@ function TreeRow({ vertex, ancestorIds }: TreeRowProps) {
   const depth = ancestorIds.length;
   const parentGroupId = ancestorIds.at(-1) ?? null;
   const isGroup = isNotionGroup(vertex);
+  const isDropTarget = isGroup && !isReference;
   // A group that contains one of its own ancestors would expand forever.
   const isCyclic = ancestorIds.includes(vertexId);
-  const canExpand = isGroup && !isCyclic;
+  const canExpand = isGroup && !isReference && !isCyclic;
   const isExpanded = canExpand && tree.isExpanded(vertexId);
   const isOnCanvas = tree.isOnCanvas(vertexId);
   const isSelected = isOnCanvas && graphSelection.isVertexSelected(vertexId);
-  const isActiveDropTarget = isGroup && tree.dropTargetGroupId === vertexId;
+  const isActiveDropTarget =
+    isDropTarget && tree.dropTargetGroupId === vertexId;
 
   const label =
     display.displayName !== LABELS.MISSING_VALUE
@@ -269,14 +280,14 @@ function TreeRow({ vertex, ancestorIds }: TreeRowProps) {
         onDragStart={event => {
           // Prevent an outer row from replacing the payload of a nested one.
           event.stopPropagation();
-          tree.onDragStart({ vertexId, parentGroupId });
+          tree.onDragStart({ vertexId, parentGroupId, isReference });
           // "copy" adds the vertex to the graph, "move" moves it into a group.
-          event.dataTransfer.effectAllowed = "copyMove";
+          event.dataTransfer.effectAllowed = isReference ? "copy" : "copyMove";
           setTreeVertexDragData(event.dataTransfer, vertexId, label);
         }}
         onDragEnd={() => tree.onDragEnd()}
         onDragOver={
-          isGroup
+          isDropTarget
             ? event => {
                 if (!tree.canDropOnGroup(vertexId, ancestorIds)) {
                   return;
@@ -290,7 +301,7 @@ function TreeRow({ vertex, ancestorIds }: TreeRowProps) {
             : undefined
         }
         onDragLeave={
-          isGroup
+          isDropTarget
             ? () => {
                 if (tree.dropTargetGroupId === vertexId) {
                   tree.setDropTargetGroupId(null);
@@ -299,7 +310,7 @@ function TreeRow({ vertex, ancestorIds }: TreeRowProps) {
             : undefined
         }
         onDrop={
-          isGroup
+          isDropTarget
             ? event => {
                 event.preventDefault();
                 tree.dropOnGroup(vertexId, ancestorIds);
@@ -320,12 +331,21 @@ function TreeRow({ vertex, ancestorIds }: TreeRowProps) {
               <ChevronRightIcon className="size-4" />
             )}
           </button>
+        ) : isReference ? (
+          <span
+            role="img"
+            aria-label="Reference"
+            title="Referenced by this group (refersTo), not contained in it"
+            className="text-text-secondary mt-1 flex size-5 shrink-0 items-center justify-center"
+          >
+            <Link2Icon className="size-3.5" />
+          </span>
         ) : (
           <span className="size-5 shrink-0" />
         )}
         <VertexIconByType
           vertexType={vertex.type}
-          className="mt-1.5 size-4 shrink-0"
+          className={cn("mt-1.5 size-4 shrink-0", isReference && "opacity-60")}
         />
         <button
           type="button"
@@ -333,7 +353,10 @@ function TreeRow({ vertex, ancestorIds }: TreeRowProps) {
           onDoubleClick={
             canExpand ? () => tree.toggleExpanded(vertexId) : undefined
           }
-          className="min-w-0 grow py-1 text-left break-words"
+          className={cn(
+            "min-w-0 grow py-1 text-left break-words",
+            isReference && "text-text-secondary italic",
+          )}
         >
           {label}
         </button>
@@ -382,7 +405,9 @@ function TreeRowChildren({
     );
   }
 
-  if (childrenQuery.data.length === 0) {
+  const { children, references } = childrenQuery.data;
+
+  if (children.length === 0 && references.length === 0) {
     return (
       <p
         className="text-text-secondary py-1 text-sm italic"
@@ -393,13 +418,22 @@ function TreeRowChildren({
     );
   }
 
+  // A vertex can be both contained and referenced, so keys are prefixed.
   return (
     <ul role="group" className="flex flex-col">
-      {childrenQuery.data.map(child => (
+      {children.map(child => (
         <TreeRow
-          key={String(child.id)}
+          key={`child:${String(child.id)}`}
           vertex={child}
           ancestorIds={ancestorIds}
+        />
+      ))}
+      {references.map(reference => (
+        <TreeRow
+          key={`reference:${String(reference.id)}`}
+          vertex={reference}
+          ancestorIds={ancestorIds}
+          isReference
         />
       ))}
     </ul>

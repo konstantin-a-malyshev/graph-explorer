@@ -6,7 +6,7 @@ export default defineConfig({
     coverage: {
       thresholds: {
         autoUpdate: (newThreshold: number) => Math.floor(newThreshold),
-        statements: 66,
+        statements: 67,
         branches: 48,
         functions: 61,
         lines: 74,

@@ -8,6 +8,7 @@ import {
   CAPTION_PROPERTY,
   NOTION_GROUP_LABEL,
   notionGroupChildrenQuery,
+  notionGroupReferencesQuery,
   rootNotionGroupsQuery,
 } from "../gremlin/notionTree";
 import { getExplorer, updateDetailsCacheFromEntities } from "./helpers";
@@ -40,27 +41,46 @@ export function rootNotionGroupsTreeQuery() {
   });
 }
 
-/** Loads the notions and notion groups directly contained by the group. */
+/** What an expanded notion group shows in the Tree View. */
+export type NotionGroupTreeContent = {
+  /** Notions and notion groups the group contains. */
+  children: Vertex[];
+  /** Vertices the group only refers to; they are not part of the group. */
+  references: Vertex[];
+};
+
+/**
+ * Loads what an expanded notion group shows: the notions and groups it
+ * contains, and the vertices it refers to.
+ */
 export function notionGroupChildrenTreeQuery(groupId: VertexId) {
   return queryOptions({
     queryKey: [...notionTreeQueryKey, "children", groupId],
     staleTime: Infinity,
-    queryFn: ({ signal, meta, client }) =>
-      fetchNotionTreeVertices(notionGroupChildrenQuery(groupId), {
-        signal,
-        meta,
-        client,
-      }),
+    queryFn: async ({
+      signal,
+      meta,
+      client,
+    }): Promise<NotionGroupTreeContent> => {
+      const context = { signal, meta, client };
+      const [children, references] = await Promise.all([
+        fetchNotionTreeVertices(notionGroupChildrenQuery(groupId), context),
+        fetchNotionTreeVertices(notionGroupReferencesQuery(groupId), context),
+      ]);
+      return { children, references };
+    },
   });
 }
 
+type NotionTreeFetchContext = {
+  signal: AbortSignal;
+  meta: GraphExplorerMeta | undefined;
+  client: QueryClient;
+};
+
 async function fetchNotionTreeVertices(
   gremlinQuery: string,
-  context: {
-    signal: AbortSignal;
-    meta: GraphExplorerMeta | undefined;
-    client: QueryClient;
-  },
+  context: NotionTreeFetchContext,
 ): Promise<Vertex[]> {
   const explorer = getExplorer(context.meta);
   if (explorer.connection.queryEngine !== "gremlin") {

@@ -1,8 +1,9 @@
 import type { Explorer } from "@/connector";
 
-import { createResultVertex } from "@/connector/entities";
+import { createResultVertex, type ResultVertex } from "@/connector/entities";
 import {
   createVertex,
+  createVertexId,
   explorerForTestingAtom,
   getAppStore,
   nodesAtom,
@@ -109,41 +110,95 @@ describe("rootNotionGroupsTreeQuery", () => {
 });
 
 describe("notionGroupChildrenTreeQuery", () => {
+  function answerByEdgeLabel(
+    explorer: FakeExplorer,
+    resultsByEdgeLabel: Record<string, ResultVertex[]>,
+  ) {
+    return vi
+      .spyOn(explorer as Explorer, "rawQuery")
+      .mockImplementation(({ query }) => {
+        const edgeLabel = Object.keys(resultsByEdgeLabel).find(label =>
+          query.includes(`.out("${label}")`),
+        );
+        return Promise.resolve({
+          results: edgeLabel ? resultsByEdgeLabel[edgeLabel] : [],
+          rawResponse: null,
+        });
+      });
+  }
+
   it("returns the children sorted with groups first, then by caption", async () => {
     const explorer = gremlinExplorer();
-    const rawQuerySpy = vi
-      .spyOn(explorer as Explorer, "rawQuery")
-      .mockResolvedValue({
-        results: [
-          createResultVertex({
-            id: "notion-10",
-            types: ["notion"],
-            attributes: { caption: "Notion 10" },
-          }),
-          createResultVertex({
-            id: "notion-2",
-            types: ["notion"],
-            attributes: { caption: "Notion 2" },
-          }),
-          createResultVertex({
-            id: "subgroup",
-            types: ["notionGroup"],
-            attributes: { caption: "Zeta" },
-          }),
-        ],
-        rawResponse: null,
-      });
+    const rawQuerySpy = answerByEdgeLabel(explorer, {
+      contains: [
+        createResultVertex({
+          id: "notion-10",
+          types: ["notion"],
+          attributes: { caption: "Notion 10" },
+        }),
+        createResultVertex({
+          id: "notion-2",
+          types: ["notion"],
+          attributes: { caption: "Notion 2" },
+        }),
+        createResultVertex({
+          id: "subgroup",
+          types: ["notionGroup"],
+          attributes: { caption: "Zeta" },
+        }),
+      ],
+    });
 
     const result = await createQueryClient().fetchQuery(
-      notionGroupChildrenTreeQuery(createVertex({ id: "group-1" }).id),
+      notionGroupChildrenTreeQuery(createVertexId("group-1")),
     );
 
-    expect(result.map(vertex => vertex.id)).toEqual([
+    expect(result.children.map(vertex => vertex.id)).toEqual([
       "subgroup",
       "notion-2",
       "notion-10",
     ]);
+    expect(result.references).toEqual([]);
     expect(rawQuerySpy.mock.calls[0][0].query).toContain('g.V("group-1")');
+  });
+
+  it("returns the referenced vertices separately from the children", async () => {
+    const explorer = gremlinExplorer();
+    const rawQuerySpy = answerByEdgeLabel(explorer, {
+      contains: [
+        createResultVertex({
+          id: "notion-1",
+          types: ["notion"],
+          attributes: { caption: "Contained" },
+        }),
+      ],
+      refersTo: [
+        createResultVertex({
+          id: "verse-1",
+          types: ["verse"],
+          attributes: { caption: "Verse B" },
+        }),
+        createResultVertex({
+          id: "other-group",
+          types: ["notionGroup"],
+          attributes: { caption: "Verse A" },
+        }),
+      ],
+    });
+
+    const result = await createQueryClient().fetchQuery(
+      notionGroupChildrenTreeQuery(createVertexId("group-1")),
+    );
+
+    expect(result.children.map(vertex => vertex.id)).toEqual(["notion-1"]);
+    expect(result.references.map(vertex => vertex.id)).toEqual([
+      "other-group",
+      "verse-1",
+    ]);
+    const queries = rawQuerySpy.mock.calls.map(([request]) => request.query);
+    expect(queries.some(query => query.includes('.out("refersTo")'))).toBe(
+      true,
+    );
   });
 });
 

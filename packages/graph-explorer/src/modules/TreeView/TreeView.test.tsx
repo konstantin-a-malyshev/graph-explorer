@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "jotai";
 import { describe, expect, test, vi } from "vitest";
@@ -57,18 +57,31 @@ function toResultVertex(vertex: Vertex) {
 
 /**
  * A notion database behind the explorer's raw Gremlin queries: it answers the
- * Tree View's root and children queries and applies moves into groups.
+ * Tree View's root, children and references queries and applies moves into
+ * groups.
  */
 class FakeNotionDatabase {
   readonly explorer = new FakeExplorer();
   private readonly parentIdByChildId = new Map<string, string>();
+  private readonly referencedIdsByGroupId = new Map<string, string[]>();
 
-  constructor(vertices: Vertex[], containment: Array<[Vertex, Vertex]> = []) {
+  constructor(
+    vertices: Vertex[],
+    containment: Array<[Vertex, Vertex]> = [],
+    references: Array<[Vertex, Vertex]> = [],
+  ) {
     for (const vertex of vertices) {
       this.explorer.addVertex(vertex);
     }
     for (const [parent, child] of containment) {
       this.parentIdByChildId.set(String(child.id), String(parent.id));
+    }
+    for (const [group, referenced] of references) {
+      const groupId = String(group.id);
+      this.referencedIdsByGroupId.set(groupId, [
+        ...(this.referencedIdsByGroupId.get(groupId) ?? []),
+        String(referenced.id),
+      ]);
     }
     this.explorer.connection = {
       ...this.explorer.connection,
@@ -130,6 +143,21 @@ class FakeNotionDatabase {
       );
       return Promise.resolve({
         results: children.map(toResultVertex),
+        rawResponse: null,
+      });
+    }
+
+    const referencesMatch = /g\.V\("([^"]+)"\)\s*\.out\("refersTo"\)/.exec(
+      query,
+    );
+    if (referencesMatch) {
+      const [, groupId] = referencesMatch;
+      const referencedIds = this.referencedIdsByGroupId.get(groupId) ?? [];
+      const referenced = this.explorer.vertices.filter(vertex =>
+        referencedIds.includes(String(vertex.id)),
+      );
+      return Promise.resolve({
+        results: referenced.map(toResultVertex),
         rawResponse: null,
       });
     }
@@ -442,6 +470,91 @@ describe("TreeView", () => {
     await screen.findByText("notion-1");
 
     dragRowOntoGroup("notion-1", "root-1");
+
+    expect(database.queriesContaining('.as("moved")')).toHaveLength(0);
+  });
+
+  test("shows referenced vertices after the children, marked as references", async () => {
+    const user = userEvent.setup();
+    const root = rootGroup("root-1");
+    const child = notion("notion-1");
+    const referencedNotion = notion("referenced-notion");
+    const database = new FakeNotionDatabase(
+      [root, child, referencedNotion],
+      [[root, child]],
+      [[root, referencedNotion]],
+    ).install();
+
+    const { store } = renderTreeView(database);
+
+    await user.click(await screen.findByRole("button", { name: "Expand" }));
+
+    const referenceRow = (await screen.findByText("referenced-notion")).closest(
+      "li",
+    )!;
+    const childRow = screen.getByText("notion-1").closest("li")!;
+    expect(
+      within(referenceRow).getByRole("img", { name: "Reference" }),
+    ).toBeInTheDocument();
+    expect(
+      within(childRow).queryByRole("img", { name: "Reference" }),
+    ).not.toBeInTheDocument();
+    expect(
+      childRow.compareDocumentPosition(referenceRow) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(store.get(nodesAtom).size).toBe(0);
+  });
+
+  test("does not expand a referenced group or accept drops onto it", async () => {
+    const user = userEvent.setup();
+    const root = rootGroup("root-1");
+    const child = notion("notion-1");
+    const referencedGroup = group("referenced-group");
+    const database = new FakeNotionDatabase(
+      [root, child, referencedGroup],
+      [[root, child]],
+      [[root, referencedGroup]],
+    ).install();
+
+    renderTreeView(database);
+
+    await user.click(await screen.findByRole("button", { name: "Expand" }));
+    await screen.findByText("referenced-group");
+
+    expect(expandButtonOf("referenced-group")).toBeNull();
+
+    dragRowOntoGroup("notion-1", "referenced-group");
+
+    expect(database.queriesContaining('.as("moved")')).toHaveLength(0);
+  });
+
+  test("lets a reference be dragged onto the graph but not moved between groups", async () => {
+    const user = userEvent.setup();
+    const root1 = rootGroup("root-1");
+    const root2 = rootGroup("root-2");
+    const referencedNotion = notion("referenced-notion");
+    const database = new FakeNotionDatabase(
+      [root1, root2, referencedNotion],
+      [],
+      [[root1, referencedNotion]],
+    ).install();
+
+    renderTreeView(database);
+
+    await user.click(expandButtonOf(await findText("root-1")));
+    const referenceRow = (await screen.findByText("referenced-notion")).closest(
+      '[draggable="true"]',
+    ) as HTMLElement;
+    const dataTransfer = new FakeDataTransfer();
+    fireDragEvent(referenceRow, "dragStart", dataTransfer);
+
+    expect(getTreeVertexDragData(dataTransfer as unknown as DataTransfer)).toBe(
+      "referenced-notion",
+    );
+    expect(dataTransfer.effectAllowed).toBe("copy");
+
+    dragRowOntoGroup("referenced-notion", "root-2");
 
     expect(database.queriesContaining('.as("moved")')).toHaveLength(0);
   });

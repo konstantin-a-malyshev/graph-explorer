@@ -13,6 +13,12 @@ export const NOTION_LABEL = "notion";
 /** Edge label that defines the parent group → child hierarchy. */
 export const CONTAINS_LABEL = "contains";
 
+/**
+ * Edge label from a group to things it only mentions. Unlike `contains`, the
+ * targets are not part of the group.
+ */
+export const REFERS_TO_LABEL = "refersTo";
+
 /** Vertex property holding the human readable name of a notion or group. */
 export const CAPTION_PROPERTY = "caption";
 
@@ -49,6 +55,18 @@ export function notionGroupChildrenQuery(groupId: VertexId): string {
     g.V(${idParam(groupId)})
       .out("${CONTAINS_LABEL}")
       .hasLabel("${NOTION_GROUP_LABEL}", "${NOTION_LABEL}")
+      .dedup()
+  `;
+}
+
+/**
+ * Builds a Gremlin traversal returning every vertex the given notion group
+ * refers to, whatever its label.
+ */
+export function notionGroupReferencesQuery(groupId: VertexId): string {
+  return query`
+    g.V(${idParam(groupId)})
+      .out("${REFERS_TO_LABEL}")
       .dedup()
   `;
 }
