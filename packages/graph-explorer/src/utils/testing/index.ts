@@ -10,3 +10,4 @@ export * from "./renderHookWithJotai";
 export * from "./sparqlHelpers";
 export * from "./waitForValueToChange";
 export * from "./createCancelledError";
+export * from "./FakeDataTransfer";

@@ -10,6 +10,7 @@ export * from "./edgeDetailsQuery";
 export * from "./edgeConnectionsQuery";
 export * from "./executeUserQuery";
 export * from "./fetchEntityDetails";
+export * from "./notionTreeQueries";
 
 // Export helper functions that are used outside this folder
 export {

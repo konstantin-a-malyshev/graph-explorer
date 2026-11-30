@@ -15,7 +15,7 @@ export interface PromiseWithCancel<T> extends Promise<T> {
   cancel?: () => void;
 }
 
-export const searchTermAtom = atomWithReset("(root)");
+export const searchTermAtom = atomWithReset("");
 export const selectedVertexTypeAtom = atomWithReset<string>(
   SEARCH_TOKENS.ALL_VERTEX_TYPES,
 );

@@ -1,151 +1,94 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAtomValue } from "jotai";
-import { ChevronDownIcon, ChevronRightIcon, ListTreeIcon } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
-import { toast } from "sonner";
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  ListTreeIcon,
+  RefreshCwIcon,
+} from "lucide-react";
+import {
+  createContext,
+  type CSSProperties,
+  useContext,
+  useRef,
+  useState,
+} from "react";
 
 import {
+  Button,
   Panel,
   PanelContent,
+  PanelError,
   PanelHeader,
+  PanelHeaderActions,
   PanelTitle,
+  Spinner,
   VertexIconByType,
 } from "@/components";
 import {
-  activeConnectionAtom,
-  type DisplayVertex,
-  edgesAtom,
-  type NeighborCounts,
+  notionGroupChildrenTreeQuery,
+  notionTreeQueryKey,
+  rootNotionGroupsTreeQuery,
+} from "@/connector";
+import {
   nodesAtom,
-  useAllNeighbors,
-  useDisplayVerticesInCanvas,
+  useDisplayVertexFromVertex,
+  useQueryEngine,
+  type Vertex,
   type VertexId,
 } from "@/core";
-import { useExpandNode, useMoveIntoGroup } from "@/hooks";
-import { useDefaultNeighborExpansionLimit } from "@/hooks/useExpandNode";
+import { useMoveIntoGroup } from "@/hooks";
 import { useGraphSelection } from "@/modules/GraphViewer/useGraphSelection";
 import { cn, LABELS } from "@/utils";
 
-import {
-  buildNotionTree,
-  CONTAINS_EDGE_TYPE,
-  isNotionGroup,
-  type NotionTreeNode,
-} from "./buildNotionTree";
+import { isNotionGroup } from "./notionTreeVertex";
+import { setTreeVertexDragData } from "./treeVertexDragData";
 
-/** Drag-and-drop callbacks and state shared by every tree row. */
-type TreeDragAndDrop = {
-  /** Only enabled on Gremlin connections, where the move can be persisted. */
-  enabled: boolean;
-  /** The group row currently hovered as a valid drop target, for highlighting. */
-  dropTargetGroupId: VertexId | null;
-  setDropTargetGroupId: (id: VertexId | null) => void;
-  /** Whether dropping the dragged vertex onto the given group is allowed. */
-  canDropOnGroup: (toGroupId: VertexId) => boolean;
-  onVertexDragStart: (vertexId: VertexId) => void;
-  onVertexDragEnd: () => void;
-  /** Persists the dragged vertex's move into the given group. */
-  onVertexDropOnGroup: (toGroupId: VertexId) => void;
+/** The tree vertex being dragged, and the group it is shown under. */
+type DraggedTreeVertex = {
+  vertexId: VertexId;
+  parentGroupId: VertexId | null;
 };
 
+/**
+ * Tree state and actions shared by every row. The tree keeps its own data and
+ * expansion state, independent from the graph canvas.
+ */
+type NotionTreeInteractions = {
+  isExpanded: (vertexId: VertexId) => boolean;
+  toggleExpanded: (vertexId: VertexId) => void;
+  isOnCanvas: (vertexId: VertexId) => boolean;
+  /** The group row currently hovered as a valid drop target. */
+  dropTargetGroupId: VertexId | null;
+  setDropTargetGroupId: (groupId: VertexId | null) => void;
+  onDragStart: (dragged: DraggedTreeVertex) => void;
+  onDragEnd: () => void;
+  /**
+   * Whether the dragged vertex can move into the group. The group's ancestors
+   * are needed to reject moving a group into its own subtree.
+   */
+  canDropOnGroup: (groupId: VertexId, groupAncestorIds: VertexId[]) => boolean;
+  /** Persists the dragged vertex's move into the group. */
+  dropOnGroup: (groupId: VertexId, groupAncestorIds: VertexId[]) => void;
+};
+
+const NotionTreeContext = createContext<NotionTreeInteractions | null>(null);
+
+function useNotionTree() {
+  const context = useContext(NotionTreeContext);
+  if (!context) {
+    throw new Error("useNotionTree must be used within a NotionTree");
+  }
+  return context;
+}
+
 export default function TreeView() {
-  const nodes = useAtomValue(nodesAtom);
-  const edges = useAtomValue(edgesAtom);
-  const displayVertices = useDisplayVerticesInCanvas();
-  const neighborCounts = useAllNeighbors();
+  const queryEngine = useQueryEngine();
+  const queryClient = useQueryClient();
+  const isSupported = queryEngine === "gremlin";
 
-  const { expandNode } = useExpandNode();
-  const expansionLimit = useDefaultNeighborExpansionLimit();
-  const expandNeighbors = (vertexId: VertexId) =>
-    expandNode({ vertexId, limit: expansionLimit ?? undefined });
-
-  const tree = useMemo(() => buildNotionTree(nodes, edges), [nodes, edges]);
-
-  const [expandedIds, setExpandedIds] = useState<Set<VertexId>>(new Set());
-
-  const toggleExpanded = (id: VertexId) =>
-    setExpandedIds(prev => {
-      const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
-      return next;
-    });
-
-  // Dragging a notion or group onto another group persists the move via Gremlin.
-  const activeConnection = useAtomValue(activeConnectionAtom);
-  const { moveIntoGroup } = useMoveIntoGroup();
-  const draggedVertexIdRef = useRef<VertexId | null>(null);
-  const [dropTargetGroupId, setDropTargetGroupId] = useState<VertexId | null>(
-    null,
-  );
-
-  // The group each vertex currently belongs to, via its incoming `contains`
-  // edge. Used to ignore no-op drops and to detect cycles.
-  const parentGroupByVertexId = useMemo(() => {
-    const map = new Map<VertexId, VertexId>();
-    for (const edge of edges.values()) {
-      if (edge.type === CONTAINS_EDGE_TYPE) {
-        map.set(edge.targetId, edge.sourceId);
-      }
-    }
-    return map;
-  }, [edges]);
-
-  // A drop would create a cycle when the target group is the dragged vertex
-  // itself or sits within the dragged vertex's own subtree.
-  const wouldCreateCycle = (draggedId: VertexId, toGroupId: VertexId) => {
-    let current: VertexId | undefined = toGroupId;
-    while (current != null) {
-      if (current === draggedId) {
-        return true;
-      }
-      current = parentGroupByVertexId.get(current);
-    }
-    return false;
-  };
-
-  const canDropOnGroup = (draggedId: VertexId | null, toGroupId: VertexId) => {
-    if (draggedId == null) {
-      return false;
-    }
-    // Already in this group, or the move would create a containment cycle.
-    if (parentGroupByVertexId.get(draggedId) === toGroupId) {
-      return false;
-    }
-    return !wouldCreateCycle(draggedId, toGroupId);
-  };
-
-  const dnd: TreeDragAndDrop = {
-    enabled: activeConnection?.queryEngine === "gremlin",
-    dropTargetGroupId,
-    setDropTargetGroupId,
-    canDropOnGroup: toGroupId =>
-      canDropOnGroup(draggedVertexIdRef.current, toGroupId),
-    onVertexDragStart: vertexId => {
-      draggedVertexIdRef.current = vertexId;
-    },
-    onVertexDragEnd: () => {
-      draggedVertexIdRef.current = null;
-    },
-    onVertexDropOnGroup: toGroupId => {
-      const draggedId = draggedVertexIdRef.current;
-      draggedVertexIdRef.current = null;
-      setDropTargetGroupId(null);
-      if (
-        draggedId == null ||
-        parentGroupByVertexId.get(draggedId) === toGroupId
-      ) {
-        return;
-      }
-      if (wouldCreateCycle(draggedId, toGroupId)) {
-        toast.error("Cannot move a group into itself or one of its subgroups");
-        return;
-      }
-      moveIntoGroup({ vertexId: draggedId, toGroupId });
-    },
-  };
+  const reloadTree = () =>
+    queryClient.invalidateQueries({ queryKey: notionTreeQueryKey });
 
   return (
     <Panel variant="sidebar">
@@ -154,140 +97,221 @@ export default function TreeView() {
           <ListTreeIcon className="size-5" />
           Tree View
         </PanelTitle>
+        {isSupported && (
+          <PanelHeaderActions>
+            <Button
+              tooltip="Reload tree"
+              variant="ghost"
+              size="icon"
+              onClick={() => void reloadTree()}
+            >
+              <RefreshCwIcon />
+            </Button>
+          </PanelHeaderActions>
+        )}
       </PanelHeader>
       <PanelContent className="p-1">
-        {tree.length === 0 ? (
-          <p className="text-text-secondary px-3 py-4 text-sm">
-            No notion groups are on the graph yet. Add a notion group to see its
-            hierarchy here.
-          </p>
+        {isSupported ? (
+          <NotionTree />
         ) : (
-          <ul role="tree" className="flex flex-col">
-            {tree.map(node => (
-              <TreeRow
-                key={String(node.vertex.id)}
-                node={node}
-                depth={0}
-                expandedIds={expandedIds}
-                onToggleExpanded={toggleExpanded}
-                displayVertices={displayVertices}
-                neighborCounts={neighborCounts}
-                onExpandNeighbors={expandNeighbors}
-                dnd={dnd}
-              />
-            ))}
-          </ul>
+          <p className="text-text-secondary px-3 py-4 text-sm">
+            The Tree View is only available for Gremlin connections.
+          </p>
         )}
       </PanelContent>
     </Panel>
   );
 }
 
-type TreeRowProps = {
-  node: NotionTreeNode;
-  depth: number;
-  expandedIds: Set<VertexId>;
-  onToggleExpanded: (id: VertexId) => void;
-  displayVertices: Map<VertexId, DisplayVertex>;
-  neighborCounts: Map<VertexId, NeighborCounts>;
-  onExpandNeighbors: (id: VertexId) => void;
-  dnd: TreeDragAndDrop;
-};
+function NotionTree() {
+  const rootsQuery = useQuery(rootNotionGroupsTreeQuery());
+  const interactions = useNotionTreeInteractions();
 
-function TreeRow({
-  node,
-  depth,
-  expandedIds,
-  onToggleExpanded,
-  displayVertices,
-  neighborCounts,
-  onExpandNeighbors,
-  dnd,
-}: TreeRowProps) {
-  const { graphSelection, replaceGraphSelection } = useGraphSelection();
+  if (rootsQuery.isPending) {
+    return <TreeLoading />;
+  }
 
-  const vertexId = node.vertex.id;
-  const hasChildren = node.children.length > 0;
-  const isExpanded = expandedIds.has(vertexId);
-  const isSelected = graphSelection.isVertexSelected(vertexId);
+  if (rootsQuery.isError) {
+    return (
+      <PanelError
+        error={rootsQuery.error}
+        onRetry={() => void rootsQuery.refetch()}
+      />
+    );
+  }
 
-  // Every tree vertex (notion or group) can be dragged; only groups accept
-  // drops.
-  const isDraggable = dnd.enabled;
-  const isDropTarget = dnd.enabled && isNotionGroup(node.vertex);
-  const isActiveDropTarget = isDropTarget && dnd.dropTargetGroupId === vertexId;
-
-  // For notion groups, the number of `contains` neighbors not yet loaded into
-  // the graph. Double clicking the row runs the graph Expand action to load
-  // them, just like the Graph View.
-  const unexpandedCount = isNotionGroup(node.vertex)
-    ? (neighborCounts.get(vertexId)?.unfetched ?? 0)
-    : 0;
-
-  const display = displayVertices.get(vertexId);
-  const label =
-    display && display.displayName !== LABELS.MISSING_VALUE
-      ? display.displayName
-      : (display?.displayId ?? String(vertexId));
+  if (rootsQuery.data.length === 0) {
+    return (
+      <p className="text-text-secondary px-3 py-4 text-sm">
+        No root notion groups found. A notion group appears here when its
+        caption contains &quot;(root)&quot;.
+      </p>
+    );
+  }
 
   return (
-    <li role="treeitem" aria-expanded={hasChildren ? isExpanded : undefined}>
+    <NotionTreeContext.Provider value={interactions}>
+      <ul role="tree" className="flex flex-col">
+        {rootsQuery.data.map(root => (
+          <TreeRow key={String(root.id)} vertex={root} ancestorIds={[]} />
+        ))}
+      </ul>
+    </NotionTreeContext.Provider>
+  );
+}
+
+function useNotionTreeInteractions(): NotionTreeInteractions {
+  const canvasVertices = useAtomValue(nodesAtom);
+  const { moveIntoGroup } = useMoveIntoGroup();
+
+  const [expandedIds, setExpandedIds] = useState<Set<VertexId>>(new Set());
+  const draggedRef = useRef<DraggedTreeVertex | null>(null);
+  const [dropTargetGroupId, setDropTargetGroupId] = useState<VertexId | null>(
+    null,
+  );
+
+  const toggleExpanded = (vertexId: VertexId) =>
+    setExpandedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(vertexId)) {
+        next.delete(vertexId);
+      } else {
+        next.add(vertexId);
+      }
+      return next;
+    });
+
+  const canDropOnGroup = (groupId: VertexId, groupAncestorIds: VertexId[]) => {
+    const dragged = draggedRef.current;
+    if (dragged == null) {
+      return false;
+    }
+    const isAlreadyInGroup = dragged.parentGroupId === groupId;
+    const wouldCreateCycle =
+      dragged.vertexId === groupId ||
+      groupAncestorIds.includes(dragged.vertexId);
+    return !isAlreadyInGroup && !wouldCreateCycle;
+  };
+
+  return {
+    isExpanded: vertexId => expandedIds.has(vertexId),
+    toggleExpanded,
+    isOnCanvas: vertexId => canvasVertices.has(vertexId),
+    dropTargetGroupId,
+    setDropTargetGroupId,
+    onDragStart: dragged => {
+      draggedRef.current = dragged;
+    },
+    onDragEnd: () => {
+      draggedRef.current = null;
+      setDropTargetGroupId(null);
+    },
+    canDropOnGroup,
+    dropOnGroup: (groupId, groupAncestorIds) => {
+      const dragged = draggedRef.current;
+      const canDrop = canDropOnGroup(groupId, groupAncestorIds);
+      draggedRef.current = null;
+      setDropTargetGroupId(null);
+      if (dragged == null || !canDrop) {
+        return;
+      }
+      moveIntoGroup({ vertexId: dragged.vertexId, toGroupId: groupId });
+    },
+  };
+}
+
+type TreeRowProps = {
+  vertex: Vertex;
+  /** Ids of the groups above this row, from the root down to its parent. */
+  ancestorIds: VertexId[];
+};
+
+function TreeRow({ vertex, ancestorIds }: TreeRowProps) {
+  const tree = useNotionTree();
+  const { graphSelection, replaceGraphSelection } = useGraphSelection();
+  const display = useDisplayVertexFromVertex(vertex);
+
+  const vertexId = vertex.id;
+  const depth = ancestorIds.length;
+  const parentGroupId = ancestorIds.at(-1) ?? null;
+  const isGroup = isNotionGroup(vertex);
+  // A group that contains one of its own ancestors would expand forever.
+  const isCyclic = ancestorIds.includes(vertexId);
+  const canExpand = isGroup && !isCyclic;
+  const isExpanded = canExpand && tree.isExpanded(vertexId);
+  const isOnCanvas = tree.isOnCanvas(vertexId);
+  const isSelected = isOnCanvas && graphSelection.isVertexSelected(vertexId);
+  const isActiveDropTarget = isGroup && tree.dropTargetGroupId === vertexId;
+
+  const label =
+    display.displayName !== LABELS.MISSING_VALUE
+      ? display.displayName
+      : display.displayId;
+
+  // Clicking only selects vertices that the user already added to the graph;
+  // the tree never adds anything to the graph by itself.
+  const selectOnCanvas = () => {
+    if (isOnCanvas) {
+      replaceGraphSelection({ vertices: [vertexId] });
+    }
+  };
+
+  return (
+    <li role="treeitem" aria-expanded={canExpand ? isExpanded : undefined}>
       <div
         className={cn(
-          "hover:bg-primary-subtle-hover flex items-start gap-1 rounded text-sm",
+          "hover:bg-primary-subtle-hover flex cursor-grab items-start gap-1 rounded text-sm",
           isSelected && "bg-brand-100 dark:bg-brand-900",
-          isDraggable && "cursor-grab",
           isActiveDropTarget && "ring-brand-500 ring-2 ring-inset",
         )}
         style={{ paddingLeft: `${depth * 16 + 4}px` }}
-        draggable={isDraggable}
-        onDragStart={
-          isDraggable
-            ? event => {
-                dnd.onVertexDragStart(vertexId);
-                event.dataTransfer.effectAllowed = "move";
-                event.dataTransfer.setData("text/plain", label);
-              }
-            : undefined
-        }
-        onDragEnd={isDraggable ? () => dnd.onVertexDragEnd() : undefined}
+        draggable
+        onDragStart={event => {
+          // Prevent an outer row from replacing the payload of a nested one.
+          event.stopPropagation();
+          tree.onDragStart({ vertexId, parentGroupId });
+          // "copy" adds the vertex to the graph, "move" moves it into a group.
+          event.dataTransfer.effectAllowed = "copyMove";
+          setTreeVertexDragData(event.dataTransfer, vertexId, label);
+        }}
+        onDragEnd={() => tree.onDragEnd()}
         onDragOver={
-          isDropTarget
+          isGroup
             ? event => {
-                if (!dnd.canDropOnGroup(vertexId)) {
+                if (!tree.canDropOnGroup(vertexId, ancestorIds)) {
                   return;
                 }
                 event.preventDefault();
                 event.dataTransfer.dropEffect = "move";
-                if (dnd.dropTargetGroupId !== vertexId) {
-                  dnd.setDropTargetGroupId(vertexId);
+                if (tree.dropTargetGroupId !== vertexId) {
+                  tree.setDropTargetGroupId(vertexId);
                 }
               }
             : undefined
         }
         onDragLeave={
-          isDropTarget
+          isGroup
             ? () => {
-                if (dnd.dropTargetGroupId === vertexId) {
-                  dnd.setDropTargetGroupId(null);
+                if (tree.dropTargetGroupId === vertexId) {
+                  tree.setDropTargetGroupId(null);
                 }
               }
             : undefined
         }
         onDrop={
-          isDropTarget
+          isGroup
             ? event => {
                 event.preventDefault();
-                dnd.onVertexDropOnGroup(vertexId);
+                tree.dropOnGroup(vertexId, ancestorIds);
               }
             : undefined
         }
       >
-        {hasChildren ? (
+        {canExpand ? (
           <button
             type="button"
             aria-label={isExpanded ? "Collapse" : "Expand"}
-            onClick={() => onToggleExpanded(vertexId)}
+            onClick={() => tree.toggleExpanded(vertexId)}
             className="text-text-secondary hover:text-text-primary mt-1 flex size-5 shrink-0 items-center justify-center"
           >
             {isExpanded ? (
@@ -300,44 +324,96 @@ function TreeRow({
           <span className="size-5 shrink-0" />
         )}
         <VertexIconByType
-          vertexType={node.vertex.type}
+          vertexType={vertex.type}
           className="mt-1.5 size-4 shrink-0"
         />
         <button
           type="button"
-          onClick={() => replaceGraphSelection({ vertices: [vertexId] })}
-          onDoubleClick={() => onExpandNeighbors(vertexId)}
+          onClick={selectOnCanvas}
+          onDoubleClick={
+            canExpand ? () => tree.toggleExpanded(vertexId) : undefined
+          }
           className="min-w-0 grow py-1 text-left break-words"
         >
           {label}
         </button>
-        {unexpandedCount > 0 && (
-          <span
-            title={`${unexpandedCount} relationships not yet expanded — double click to expand`}
-            aria-label={`${unexpandedCount} relationships not yet expanded`}
-            className="bg-primary-subtle text-text-secondary mt-1 mr-1 shrink-0 rounded-full px-1.5 text-xs leading-5 tabular-nums"
-          >
-            {unexpandedCount}
-          </span>
-        )}
       </div>
-      {hasChildren && isExpanded && (
-        <ul role="group" className="flex flex-col">
-          {node.children.map(child => (
-            <TreeRow
-              key={String(child.vertex.id)}
-              node={child}
-              depth={depth + 1}
-              expandedIds={expandedIds}
-              onToggleExpanded={onToggleExpanded}
-              displayVertices={displayVertices}
-              neighborCounts={neighborCounts}
-              onExpandNeighbors={onExpandNeighbors}
-              dnd={dnd}
-            />
-          ))}
-        </ul>
+      {isExpanded && (
+        <TreeRowChildren
+          groupId={vertexId}
+          ancestorIds={[...ancestorIds, vertexId]}
+        />
       )}
     </li>
+  );
+}
+
+function TreeRowChildren({
+  groupId,
+  ancestorIds,
+}: {
+  groupId: VertexId;
+  /** Ids of the groups above the children, including their parent group. */
+  ancestorIds: VertexId[];
+}) {
+  const childrenQuery = useQuery(notionGroupChildrenTreeQuery(groupId));
+  const indentation = { paddingLeft: `${ancestorIds.length * 16 + 28}px` };
+
+  if (childrenQuery.isPending) {
+    return <TreeLoading style={indentation} />;
+  }
+
+  if (childrenQuery.isError) {
+    return (
+      <p
+        className="text-text-secondary py-1 text-sm"
+        style={indentation}
+        role="alert"
+      >
+        Failed to load.{" "}
+        <button
+          type="button"
+          className="text-text-primary underline"
+          onClick={() => void childrenQuery.refetch()}
+        >
+          Retry
+        </button>
+      </p>
+    );
+  }
+
+  if (childrenQuery.data.length === 0) {
+    return (
+      <p
+        className="text-text-secondary py-1 text-sm italic"
+        style={indentation}
+      >
+        Empty
+      </p>
+    );
+  }
+
+  return (
+    <ul role="group" className="flex flex-col">
+      {childrenQuery.data.map(child => (
+        <TreeRow
+          key={String(child.id)}
+          vertex={child}
+          ancestorIds={ancestorIds}
+        />
+      ))}
+    </ul>
+  );
+}
+
+function TreeLoading({ style }: { style?: CSSProperties }) {
+  return (
+    <div
+      className="text-text-secondary flex items-center gap-2 px-3 py-1 text-sm"
+      style={style}
+    >
+      <Spinner className="size-4" />
+      Loading…
+    </div>
   );
 }

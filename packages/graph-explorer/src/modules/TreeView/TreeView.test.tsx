@@ -1,17 +1,18 @@
 // @vitest-environment happy-dom
 import { QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "jotai";
 import { describe, expect, test, vi } from "vitest";
 
+import type { Explorer } from "@/connector";
+
 import { TooltipProvider } from "@/components";
-import { createResultEdge } from "@/connector/entities";
+import { createResultEdge, createResultVertex } from "@/connector/entities";
 import {
   type AppStore,
   createEdge,
   createVertex,
-  type Edge,
   edgesAtom,
   getAppStore,
   nodesAtom,
@@ -21,34 +22,133 @@ import {
   type Vertex,
 } from "@/core";
 import { createQueryClient } from "@/core/queryClient";
-import { DbState, FakeExplorer } from "@/utils/testing";
+import {
+  DbState,
+  FakeDataTransfer,
+  FakeExplorer,
+  fireDragEvent,
+} from "@/utils/testing";
 
+import {
+  getTreeVertexDragData,
+  TREE_VERTEX_DRAG_TYPE,
+} from "./treeVertexDragData";
 import TreeView from "./TreeView";
 
-function vertex(id: string, type: string): Vertex {
-  return createVertex({ id, types: [type] });
+function group(id: string, caption = id) {
+  return createVertex({ id, types: ["notionGroup"], attributes: { caption } });
 }
 
-function containsEdge(source: Vertex, target: Vertex) {
-  return createEdge({
-    id: `${String(source.id)}-contains-${String(target.id)}`,
-    type: "contains",
-    sourceId: source.id,
-    targetId: target.id,
+function rootGroup(id: string) {
+  return group(id, `${id} (root)`);
+}
+
+function notion(id: string) {
+  return createVertex({ id, types: ["notion"], attributes: { caption: id } });
+}
+
+function toResultVertex(vertex: Vertex) {
+  return createResultVertex({
+    id: vertex.id,
+    types: vertex.types,
+    attributes: vertex.attributes,
   });
 }
 
-function renderTreeView(dbState: DbState, setup?: (store: AppStore) => void) {
+/**
+ * A notion database behind the explorer's raw Gremlin queries: it answers the
+ * Tree View's root and children queries and applies moves into groups.
+ */
+class FakeNotionDatabase {
+  readonly explorer = new FakeExplorer();
+  private readonly parentIdByChildId = new Map<string, string>();
+
+  constructor(vertices: Vertex[], containment: Array<[Vertex, Vertex]> = []) {
+    for (const vertex of vertices) {
+      this.explorer.addVertex(vertex);
+    }
+    for (const [parent, child] of containment) {
+      this.parentIdByChildId.set(String(child.id), String(parent.id));
+    }
+    this.explorer.connection = {
+      ...this.explorer.connection,
+      queryEngine: "gremlin",
+    };
+  }
+
+  readonly rawQuery = vi
+    .fn<Explorer["rawQuery"]>()
+    .mockImplementation(({ query }) => this.answer(query));
+
+  install() {
+    vi.spyOn(this.explorer as Explorer, "rawQuery").mockImplementation(
+      this.rawQuery,
+    );
+    return this;
+  }
+
+  queriesContaining(text: string) {
+    return this.rawQuery.mock.calls.filter(([request]) =>
+      request.query.includes(text),
+    );
+  }
+
+  private answer(query: string) {
+    if (query.includes("(root)")) {
+      const roots = this.explorer.vertices.filter(vertex =>
+        String(vertex.attributes.caption ?? "").includes("(root)"),
+      );
+      return Promise.resolve({
+        results: roots.map(toResultVertex),
+        rawResponse: null,
+      });
+    }
+
+    const moveMatch =
+      /g\.V\("([^"]+)"\)\.as\("moved"\)[\s\S]*\.V\("([^"]+)"\)/.exec(query);
+    if (moveMatch) {
+      const [, movedId, toGroupId] = moveMatch;
+      this.parentIdByChildId.set(movedId, toGroupId);
+      return Promise.resolve({
+        results: [
+          createResultEdge({
+            id: `${toGroupId}-contains-${movedId}`,
+            type: "contains",
+            sourceId: toGroupId,
+            targetId: movedId,
+          }),
+        ],
+        rawResponse: null,
+      });
+    }
+
+    const childrenMatch = /g\.V\("([^"]+)"\)\s*\.out\("contains"\)/.exec(query);
+    if (childrenMatch) {
+      const [, groupId] = childrenMatch;
+      const children = this.explorer.vertices.filter(
+        vertex => this.parentIdByChildId.get(String(vertex.id)) === groupId,
+      );
+      return Promise.resolve({
+        results: children.map(toResultVertex),
+        rawResponse: null,
+      });
+    }
+
+    return Promise.reject(new Error(`Unexpected query: ${query}`));
+  }
+}
+
+function renderTreeView(
+  database: FakeNotionDatabase,
+  setup?: (store: AppStore) => void,
+) {
   const store = getAppStore();
-  // Use a Gremlin connection so the display id matches the raw vertex id and so
-  // the move mutation (which requires Gremlin) is enabled. The explorer carries
-  // its own connection, so align it too.
+  const dbState = new DbState(database.explorer);
   dbState.activeConfig.connection!.queryEngine = "gremlin";
-  dbState.explorer.connection = {
-    ...dbState.explorer.connection,
-    queryEngine: "gremlin",
-  };
   dbState.applyTo(store);
+  // The canvas starts empty: the tree never depends on it.
+  store.set(nodesAtom, toNodeMap([]));
+  store.set(edgesAtom, toEdgeMap([]));
   setup?.(store);
 
   const queryClient = createQueryClient();
@@ -71,254 +171,314 @@ function renderTreeView(dbState: DbState, setup?: (store: AppStore) => void) {
   return { store, ...result };
 }
 
+function expandButtonOf(label: string) {
+  const row = screen.getByText(label).closest("div") as HTMLElement;
+  return row.querySelector('button[aria-label="Expand"]') as HTMLElement;
+}
+
 describe("TreeView", () => {
-  test("shows an empty state when there are no notion groups", () => {
-    renderTreeView(new DbState(new FakeExplorer()));
+  test("loads root notion groups without anything on the graph", async () => {
+    const database = new FakeNotionDatabase([
+      rootGroup("root-1"),
+      group("other-group"),
+      notion("notion-1"),
+    ]).install();
+
+    const { store } = renderTreeView(database);
+
+    expect(await screen.findByText("root-1")).toBeVisible();
+    expect(screen.queryByText("other-group")).not.toBeInTheDocument();
+    expect(screen.queryByText("notion-1")).not.toBeInTheDocument();
+    expect(store.get(nodesAtom).size).toBe(0);
+  });
+
+  test("shows an empty state when there are no root groups", async () => {
+    const database = new FakeNotionDatabase([group("group-1")]).install();
+
+    renderTreeView(database);
 
     expect(
-      screen.getByText(/No notion groups are on the graph/i),
+      await screen.findByText(/No root notion groups found/i),
     ).toBeVisible();
   });
 
-  test("renders notion group roots and reveals children when expanded", async () => {
+  test("explains that only Gremlin connections are supported", () => {
+    const database = new FakeNotionDatabase([rootGroup("root-1")]).install();
+    const store = getAppStore();
+    const dbState = new DbState(database.explorer);
+    dbState.activeConfig.connection!.queryEngine = "sparql";
+    dbState.applyTo(store);
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <Provider store={store}>
+          <TooltipProvider>
+            <TreeView />
+          </TooltipProvider>
+        </Provider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByText(/only available for Gremlin/i)).toBeVisible();
+    expect(database.rawQuery).not.toHaveBeenCalled();
+  });
+
+  test("loads children on expand and hides them on collapse, without touching the graph", async () => {
     const user = userEvent.setup();
-    const group = vertex("group-1", "notionGroup");
-    const notion = vertex("notion-1", "notion");
+    const root = rootGroup("root-1");
+    const child = notion("notion-1");
+    const database = new FakeNotionDatabase(
+      [root, child],
+      [[root, child]],
+    ).install();
 
-    renderTreeView(new DbState(new FakeExplorer()), store => {
-      store.set(nodesAtom, toNodeMap([group, notion]));
-      store.set(edgesAtom, toEdgeMap([containsEdge(group, notion)]));
-    });
+    const { store } = renderTreeView(database);
 
-    expect(screen.getByText("group-1")).toBeVisible();
+    await user.click(await screen.findByRole("button", { name: "Expand" }));
+    expect(await screen.findByText("notion-1")).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Collapse" }));
     expect(screen.queryByText("notion-1")).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Expand" }));
+    expect(store.get(nodesAtom).size).toBe(0);
+    expect(store.get(edgesAtom).size).toBe(0);
+  });
 
+  test("expands nested groups level by level", async () => {
+    const user = userEvent.setup();
+    const root = rootGroup("root-1");
+    const subgroup = group("subgroup-1");
+    const leaf = notion("notion-1");
+    const database = new FakeNotionDatabase(
+      [root, subgroup, leaf],
+      [
+        [root, subgroup],
+        [subgroup, leaf],
+      ],
+    ).install();
+
+    renderTreeView(database);
+
+    await user.click(await screen.findByRole("button", { name: "Expand" }));
+    await screen.findByText("subgroup-1");
+    expect(screen.queryByText("notion-1")).not.toBeInTheDocument();
+
+    await user.click(expandButtonOf("subgroup-1"));
+
+    expect(await screen.findByText("notion-1")).toBeVisible();
+  });
+
+  test("toggles a group on double click", async () => {
+    const user = userEvent.setup();
+    const root = rootGroup("root-1");
+    const child = notion("notion-1");
+    const database = new FakeNotionDatabase(
+      [root, child],
+      [[root, child]],
+    ).install();
+
+    renderTreeView(database);
+
+    await user.dblClick(await screen.findByText("root-1"));
+    expect(await screen.findByText("notion-1")).toBeVisible();
+
+    await user.dblClick(screen.getByText("root-1"));
+    expect(screen.queryByText("notion-1")).not.toBeInTheDocument();
+  });
+
+  test("shows that an expanded group is empty", async () => {
+    const user = userEvent.setup();
+    const database = new FakeNotionDatabase([rootGroup("root-1")]).install();
+
+    renderTreeView(database);
+
+    await user.click(await screen.findByRole("button", { name: "Expand" }));
+
+    expect(await screen.findByText("Empty")).toBeVisible();
+  });
+
+  test("keeps the tree unchanged when the graph changes", async () => {
+    const user = userEvent.setup();
+    const root = rootGroup("root-1");
+    const child = notion("notion-1");
+    const database = new FakeNotionDatabase(
+      [root, child],
+      [[root, child]],
+    ).install();
+
+    const { store } = renderTreeView(database, s => {
+      s.set(nodesAtom, toNodeMap([root, child]));
+    });
+
+    await user.click(await screen.findByRole("button", { name: "Expand" }));
+    await screen.findByText("notion-1");
+
+    store.set(nodesAtom, toNodeMap([]));
+
+    await waitFor(() => expect(store.get(nodesAtom).size).toBe(0));
+    expect(screen.getByText("root-1")).toBeVisible();
     expect(screen.getByText("notion-1")).toBeVisible();
   });
 
-  test("shows the count of unexpanded relationships on a notion group", async () => {
-    const explorer = new FakeExplorer();
-    const group = vertex("group-1", "notionGroup");
-    const notionA = vertex("notion-1", "notion");
-    const notionB = vertex("notion-2", "notion");
+  test("selects the vertex on the graph when its row is clicked and it is on the graph", async () => {
+    const user = userEvent.setup();
+    const root = rootGroup("root-1");
+    const database = new FakeNotionDatabase([root]).install();
 
-    // The database knows about the group and its two `contains` neighbors.
-    explorer.addVertex(group);
-    explorer.addVertex(notionA);
-    explorer.addVertex(notionB);
-    explorer.addEdge(containsEdge(group, notionA));
-    explorer.addEdge(containsEdge(group, notionB));
-
-    renderTreeView(new DbState(explorer), store => {
-      // Only the group is on the canvas, so both neighbors are unexpanded.
-      store.set(nodesAtom, toNodeMap([group]));
-      store.set(edgesAtom, toEdgeMap([]));
+    const { store } = renderTreeView(database, s => {
+      s.set(nodesAtom, toNodeMap([root]));
     });
 
-    expect(await screen.findByText("2")).toBeVisible();
+    await user.click(await screen.findByText("root-1"));
+
+    expect(store.get(nodesSelectedIdsAtom)).toEqual(new Set([root.id]));
   });
 
-  test("expands the vertex's neighbors into the graph on double click", async () => {
+  test("does not select or add a vertex that is not on the graph", async () => {
     const user = userEvent.setup();
-    const explorer = new FakeExplorer();
-    const group = vertex("group-1", "notionGroup");
-    const notion = vertex("notion-1", "notion");
+    const root = rootGroup("root-1");
+    const database = new FakeNotionDatabase([root]).install();
 
-    explorer.addVertex(group);
-    explorer.addVertex(notion);
-    explorer.addEdge(containsEdge(group, notion));
+    const { store } = renderTreeView(database);
 
-    const { store } = renderTreeView(new DbState(explorer), s => {
-      s.set(nodesAtom, toNodeMap([group]));
-      s.set(edgesAtom, toEdgeMap([]));
-    });
+    await user.click(await screen.findByText("root-1"));
 
-    // The neighbor is not in the graph yet.
-    expect(store.get(nodesAtom).has(notion.id)).toBe(false);
+    expect(store.get(nodesSelectedIdsAtom).size).toBe(0);
+    expect(store.get(nodesAtom).size).toBe(0);
+  });
 
-    await user.dblClick(screen.getByText("group-1"));
+  test("puts the vertex id on the drag data so it can be dropped on the graph", async () => {
+    const database = new FakeNotionDatabase([rootGroup("root-1")]).install();
 
-    // Double click runs the graph Expand action, loading the neighbor.
+    renderTreeView(database);
+
+    const row = (await screen.findByText("root-1")).closest(
+      '[draggable="true"]',
+    ) as HTMLElement;
+    const dataTransfer = new FakeDataTransfer();
+    fireDragEvent(row, "dragStart", dataTransfer);
+
+    expect(dataTransfer.types).toContain(TREE_VERTEX_DRAG_TYPE);
+    expect(getTreeVertexDragData(dataTransfer as unknown as DataTransfer)).toBe(
+      "root-1",
+    );
+    expect(dataTransfer.effectAllowed).toBe("copyMove");
+  });
+
+  test("moves a notion to another group when dropped onto it and reloads the tree", async () => {
+    const user = userEvent.setup();
+    const root1 = rootGroup("root-1");
+    const root2 = rootGroup("root-2");
+    const movedNotion = notion("notion-1");
+    const database = new FakeNotionDatabase(
+      [root1, root2, movedNotion],
+      [[root1, movedNotion]],
+    ).install();
+
+    renderTreeView(database);
+
+    await user.click(expandButtonOf(await findText("root-1")));
+    await screen.findByText("notion-1");
+    await user.click(expandButtonOf("root-2"));
+    await screen.findByText("Empty");
+
+    dragRowOntoGroup("notion-1", "root-2");
+
+    // The reloaded tree shows the notion under root-2 only.
     await waitFor(() => {
-      expect(store.get(nodesAtom).has(notion.id)).toBe(true);
+      const root2Item = screen.getByText("root-2").closest("li")!;
+      expect(root2Item.textContent).toContain("notion-1");
+      const root1Item = screen.getByText("root-1").closest("li")!;
+      expect(root1Item.textContent).not.toContain("notion-1");
     });
+    expect(database.queriesContaining('.as("moved")')).toHaveLength(1);
   });
 
-  test("selects the vertex on the graph when a row is clicked", async () => {
-    const user = userEvent.setup();
-    const group = vertex("group-1", "notionGroup");
-
-    const { store } = renderTreeView(new DbState(new FakeExplorer()), s => {
-      s.set(nodesAtom, toNodeMap([group]));
-      s.set(edgesAtom, toEdgeMap([]));
+  test("adds the new contains edge to the graph only when both ends are on it", async () => {
+    const root1 = rootGroup("root-1");
+    const root2 = rootGroup("root-2");
+    const movedNotion = notion("notion-1");
+    const oldEdge = createEdge({
+      id: "root-1-contains-notion-1",
+      type: "contains",
+      sourceId: root1.id,
+      targetId: movedNotion.id,
     });
+    const database = new FakeNotionDatabase(
+      [root1, root2, movedNotion],
+      [[root1, movedNotion]],
+    ).install();
 
-    await user.click(screen.getByText("group-1"));
-
-    expect(store.get(nodesSelectedIdsAtom)).toEqual(new Set([group.id]));
-  });
-
-  test("moves a notion to another group when dropped onto it", async () => {
-    const user = userEvent.setup();
-    const explorer = new FakeExplorer();
-    const group1 = vertex("group-1", "notionGroup");
-    const group2 = vertex("group-2", "notionGroup");
-    const notion = vertex("notion-1", "notion");
-    const oldEdge = containsEdge(group1, notion);
-
-    // The database returns the freshly created `contains` edge.
-    const rawQuerySpy = vi.spyOn(explorer, "rawQuery").mockResolvedValue({
-      results: [
-        createResultEdge({
-          id: "group-2-contains-notion-1",
-          type: "contains",
-          sourceId: "group-2",
-          targetId: "notion-1",
-        }),
-      ],
-      rawResponse: null,
-    });
-
-    const { store } = renderTreeView(new DbState(explorer), s => {
-      s.set(nodesAtom, toNodeMap([group1, group2, notion]));
+    const { store } = renderTreeView(database, s => {
+      // root-2 is not on the graph.
+      s.set(nodesAtom, toNodeMap([root1, movedNotion]));
       s.set(edgesAtom, toEdgeMap([oldEdge]));
     });
 
-    // Reveal the notion under its current group.
-    await user.click(screen.getByRole("button", { name: "Expand" }));
+    const user = userEvent.setup();
+    await user.click(expandButtonOf(await findText("root-1")));
+    await screen.findByText("notion-1");
 
-    dragRowOntoGroup("notion-1", "group-2");
+    dragRowOntoGroup("notion-1", "root-2");
 
-    await waitFor(
-      () => {
-        const edges = store.get(edgesAtom);
-        expect(edges.has(oldEdge.id)).toBe(false);
-        const newEdge = findEdge(
-          edges,
-          edge => edge.sourceId === group2.id && edge.targetId === notion.id,
-        );
-        expect(newEdge).toBeDefined();
-        expect(newEdge?.type).toBe("contains");
-      },
-      { timeout: 3000 },
-    );
-    expect(rawQuerySpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(store.get(edgesAtom).has(oldEdge.id)).toBe(false);
+    });
+    expect(store.get(edgesAtom).size).toBe(0);
   });
 
   test("does nothing when a notion is dropped onto its current group", async () => {
     const user = userEvent.setup();
-    const explorer = new FakeExplorer();
-    const group = vertex("group-1", "notionGroup");
-    const notion = vertex("notion-1", "notion");
+    const root = rootGroup("root-1");
+    const child = notion("notion-1");
+    const database = new FakeNotionDatabase(
+      [root, child],
+      [[root, child]],
+    ).install();
 
-    const rawQuerySpy = vi.spyOn(explorer, "rawQuery");
+    renderTreeView(database);
 
-    renderTreeView(new DbState(explorer), s => {
-      s.set(nodesAtom, toNodeMap([group, notion]));
-      s.set(edgesAtom, toEdgeMap([containsEdge(group, notion)]));
-    });
+    await user.click(await screen.findByRole("button", { name: "Expand" }));
+    await screen.findByText("notion-1");
 
-    await user.click(screen.getByRole("button", { name: "Expand" }));
+    dragRowOntoGroup("notion-1", "root-1");
 
-    dragRowOntoGroup("notion-1", "group-1");
-
-    expect(rawQuerySpy).not.toHaveBeenCalled();
-  });
-
-  test("moves a notion group into another group when dropped onto it", async () => {
-    const user = userEvent.setup();
-    const explorer = new FakeExplorer();
-    const parent = vertex("group-1", "notionGroup");
-    const target = vertex("group-2", "notionGroup");
-    const subgroup = vertex("subgroup-1", "notionGroup");
-    const oldEdge = containsEdge(parent, subgroup);
-
-    const rawQuerySpy = vi.spyOn(explorer, "rawQuery").mockResolvedValue({
-      results: [
-        createResultEdge({
-          id: "group-2-contains-subgroup-1",
-          type: "contains",
-          sourceId: "group-2",
-          targetId: "subgroup-1",
-        }),
-      ],
-      rawResponse: null,
-    });
-
-    const { store } = renderTreeView(new DbState(explorer), s => {
-      s.set(nodesAtom, toNodeMap([parent, target, subgroup]));
-      s.set(edgesAtom, toEdgeMap([oldEdge]));
-    });
-
-    // Reveal the subgroup under its current parent.
-    await user.click(screen.getByRole("button", { name: "Expand" }));
-
-    dragRowOntoGroup("subgroup-1", "group-2");
-
-    await waitFor(
-      () => {
-        const edges = store.get(edgesAtom);
-        expect(edges.has(oldEdge.id)).toBe(false);
-        const newEdge = findEdge(
-          edges,
-          edge => edge.sourceId === target.id && edge.targetId === subgroup.id,
-        );
-        expect(newEdge).toBeDefined();
-      },
-      { timeout: 3000 },
-    );
-    expect(rawQuerySpy).toHaveBeenCalledTimes(1);
+    expect(database.queriesContaining('.as("moved")')).toHaveLength(0);
   });
 
   test("does not move a group into one of its own subgroups", async () => {
     const user = userEvent.setup();
-    const explorer = new FakeExplorer();
-    const parent = vertex("group-1", "notionGroup");
-    const child = vertex("group-2", "notionGroup");
+    const root = rootGroup("root-1");
+    const subgroup = group("subgroup-1");
+    const database = new FakeNotionDatabase(
+      [root, subgroup],
+      [[root, subgroup]],
+    ).install();
 
-    const rawQuerySpy = vi.spyOn(explorer, "rawQuery");
+    renderTreeView(database);
 
-    renderTreeView(new DbState(explorer), s => {
-      s.set(nodesAtom, toNodeMap([parent, child]));
-      s.set(edgesAtom, toEdgeMap([containsEdge(parent, child)]));
-    });
+    await user.click(await screen.findByRole("button", { name: "Expand" }));
+    await screen.findByText("subgroup-1");
 
-    // Reveal the child group, then try to drop its parent onto it.
-    await user.click(screen.getByRole("button", { name: "Expand" }));
+    dragRowOntoGroup("root-1", "subgroup-1");
 
-    dragRowOntoGroup("group-1", "group-2");
-
-    expect(rawQuerySpy).not.toHaveBeenCalled();
+    expect(database.queriesContaining('.as("moved")')).toHaveLength(0);
   });
 });
 
-/** A minimal DataTransfer stand-in for jsdom/happy-dom drag events. */
-function fakeDataTransfer() {
-  return {
-    effectAllowed: "",
-    dropEffect: "",
-    setData: vi.fn(),
-    getData: vi.fn(),
-  };
+async function findText(text: string) {
+  await screen.findByText(text);
+  return text;
 }
 
-function dragRowOntoGroup(notionLabel: string, groupLabel: string) {
-  const notionRow = screen
-    .getByText(notionLabel)
+function dragRowOntoGroup(draggedLabel: string, groupLabel: string) {
+  const draggedRow = screen
+    .getByText(draggedLabel)
     .closest('[draggable="true"]') as HTMLElement;
   const groupRow = screen.getByText(groupLabel).closest("div") as HTMLElement;
-  const dataTransfer = fakeDataTransfer();
+  const dataTransfer = new FakeDataTransfer();
 
-  fireEvent.dragStart(notionRow, { dataTransfer });
-  fireEvent.dragOver(groupRow, { dataTransfer });
-  fireEvent.drop(groupRow, { dataTransfer });
-}
-
-function findEdge(
-  edges: Map<unknown, Edge>,
-  predicate: (edge: Edge) => boolean,
-): Edge | undefined {
-  return [...edges.values()].find(predicate);
+  fireDragEvent(draggedRow, "dragStart", dataTransfer);
+  fireDragEvent(groupRow, "dragOver", dataTransfer);
+  fireDragEvent(groupRow, "drop", dataTransfer);
 }

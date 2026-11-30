@@ -56,6 +56,7 @@ import { GraphViewerEmptyState } from "./GraphViewerEmptyState";
 import { ImportGraphButton } from "./ImportGraphButton";
 import ContextMenu from "./internalComponents/ContextMenu";
 import useContextMenu from "./useContextMenu";
+import { useDropTreeVertexOnGraph } from "./useDropTreeVertexOnGraph";
 import { useGraphSelection } from "./useGraphSelection";
 import useGraphStyles from "./useGraphStyles";
 import useNodeBadges from "./useNodeBadges";
@@ -146,6 +147,8 @@ function GraphViewerContent({
     });
   };
 
+  const { isTreeVertexOver, dropTargetProps } = useDropTreeVertexOnGraph();
+
   const layout = useAtomValue(graphLayoutSelectionAtom);
 
   const nodes = useRenderedVertices();
@@ -184,7 +187,14 @@ function GraphViewerContent({
             </Button>
           </PanelHeaderActions>
         </PanelHeader>
-        <PanelContent className="bg-background-secondary grid" ref={parentRef}>
+        <PanelContent
+          className={cn(
+            "bg-background-secondary grid",
+            isTreeVertexOver && "ring-brand-500 ring-2 ring-inset",
+          )}
+          ref={parentRef}
+          {...dropTargetProps}
+        >
           <Graph
             nodes={nodes}
             edges={edges}

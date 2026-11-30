@@ -100,7 +100,7 @@ describe("useResetState", () => {
 
     act(() => result.current());
 
-    expect(store.get(searchTermAtom)).toBe("(root)");
+    expect(store.get(searchTermAtom)).toBe("");
     expect(store.get(selectedVertexTypeAtom)).toBe("__all");
     expect(store.get(selectedAttributeAtom)).toBe("caption");
     expect(store.get(partialMatchAtom)).toBe(true);

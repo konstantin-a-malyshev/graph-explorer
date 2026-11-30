@@ -6,13 +6,17 @@ import { toast } from "sonner";
 
 import type { ResultEdge } from "@/connector/entities";
 
-import { neighborsCountQuery, setEdgeDetailsQueryCache } from "@/connector";
+import {
+  neighborsCountQuery,
+  notionTreeQueryKey,
+  setEdgeDetailsQueryCache,
+} from "@/connector";
 import {
   type MoveIntoGroupRequest,
   moveIntoGroupQuery,
 } from "@/connector/gremlin/moveIntoGroup";
 import { getExplorer } from "@/connector/queries/helpers";
-import { createEdge, edgesAtom, type VertexId } from "@/core";
+import { createEdge, edgesAtom, nodesAtom, type VertexId } from "@/core";
 import { loggerSelector } from "@/core/connector";
 import { logger } from "@/utils";
 import { createDisplayError } from "@/utils/createDisplayError";
@@ -24,8 +28,8 @@ const CONTAINS_EDGE_TYPE = "contains";
 
 /**
  * Persists the move of a vertex (a notion or a notion group) into a new notion
- * group directly through the Gremlin connection, then syncs the in-memory graph
- * so the canvas and Tree View reflect the change without a re-query.
+ * group directly through the Gremlin connection, then reloads the Tree View and
+ * syncs the graph canvas for whichever of the vertices are shown on it.
  *
  * Only valid for Gremlin connections — `contains` is a property-graph edge.
  */
@@ -34,6 +38,9 @@ export function useMoveIntoGroup() {
   const removeFromGraph = useRemoveFromGraph();
   const remoteLogger = useAtomValue(loggerSelector);
   const getEdges = useAtomCallback(useCallback(get => get(edgesAtom), []));
+  const getCanvasVertices = useAtomCallback(
+    useCallback(get => get(nodesAtom), []),
+  );
 
   const { mutate: moveIntoGroup, isPending } = useMutation({
     scope: {
@@ -66,6 +73,9 @@ export function useMoveIntoGroup() {
 
       const response = await movePromise;
 
+      // The tree loads its own data, so reload it to show the new hierarchy.
+      await client.invalidateQueries({ queryKey: notionTreeQueryKey });
+
       // The traversal returns the newly created `contains` edge. We map it
       // through the standard edge result so its id matches what a later fetch
       // would return, even for engines (e.g. JanusGraph) with composite edge
@@ -83,8 +93,9 @@ export function useMoveIntoGroup() {
 
       const newEdge = createEdge(newEdgeResult);
 
-      // Drop the vertex's previous `contains` edge(s) from the graph, then add
-      // the new one so the tree re-roots the vertex under its new group.
+      // Drop the vertex's previous `contains` edge(s) from the graph canvas.
+      // The new edge is only added when both of its ends are on the canvas,
+      // since the tree can move vertices that were never added to the graph.
       const oldContainsEdgeIds = getEdges()
         .values()
         .filter(
@@ -104,10 +115,16 @@ export function useMoveIntoGroup() {
 
       removeFromGraph({ edges: oldContainsEdgeIds });
       setEdgeDetailsQueryCache(client, newEdge);
-      await addToGraph({ edges: [newEdge] });
+      const canvasVertices = getCanvasVertices();
+      const areBothEndsOnCanvas =
+        canvasVertices.has(newEdge.sourceId) &&
+        canvasVertices.has(newEdge.targetId);
+      if (areBothEndsOnCanvas) {
+        await addToGraph({ edges: [newEdge] });
+      }
 
       // Neighbor counts changed for the vertex and the involved groups, so the
-      // tree's "unexpanded" badges need to refetch from the database.
+      // graph's neighbor badges need to refetch from the database.
       const affectedVertexIds: VertexId[] = [
         request.vertexId,
         request.toGroupId,

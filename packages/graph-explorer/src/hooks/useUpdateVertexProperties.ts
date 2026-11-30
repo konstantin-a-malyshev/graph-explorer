@@ -14,6 +14,7 @@ import {
   setVertexDetailsQueryCache,
   updateVertexGraphCanvasState,
 } from "@/connector/queries/helpers";
+import { notionTreeQueryKey } from "@/connector/queries/notionTreeQueries";
 import { createVertex } from "@/core";
 import { loggerSelector } from "@/core/connector";
 import { logger } from "@/utils";
@@ -59,6 +60,9 @@ export function useUpdateVertexProperties() {
       });
 
       const response = await updatePromise;
+
+      // A caption change can rename a tree row or add or remove a root group.
+      await client.invalidateQueries({ queryKey: notionTreeQueryKey });
 
       // The traversal ends at the updated vertex. Map it through the standard
       // result so its id and attributes match what a later fetch would return,
