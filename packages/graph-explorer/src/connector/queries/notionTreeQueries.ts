@@ -3,12 +3,13 @@ import { type QueryClient, queryOptions } from "@tanstack/react-query";
 import type { Vertex, VertexId, VertexType } from "@/core";
 import type { GraphExplorerMeta } from "@/core/queryClient";
 
-import { getAllGraphableEntities } from "../entities";
+import { getAllGraphableEntities, type ResultVertex } from "../entities";
 import {
   CAPTION_PROPERTY,
   NOTION_GROUP_LABEL,
   notionGroupChildrenQuery,
   notionGroupReferencesQuery,
+  notionTreePathToRootQuery,
   rootNotionGroupsQuery,
 } from "../gremlin/notionTree";
 import { getExplorer, updateDetailsCacheFromEntities } from "./helpers";
@@ -68,6 +69,41 @@ export function notionGroupChildrenTreeQuery(groupId: VertexId) {
         fetchNotionTreeVertices(notionGroupReferencesQuery(groupId), context),
       ]);
       return { children, references };
+    },
+  });
+}
+
+/**
+ * Finds where a vertex sits in the Tree View: the ids of one chain of groups
+ * from a root group down to the vertex, ending with the vertex itself. Empty
+ * when no root group contains the vertex.
+ *
+ * Always asks the database, because the tree may have changed since the last
+ * lookup.
+ */
+export function notionTreePathQuery(vertexId: VertexId) {
+  return queryOptions({
+    queryKey: [...notionTreeQueryKey, "path", vertexId],
+    staleTime: 0,
+    queryFn: async ({ signal, meta }): Promise<VertexId[]> => {
+      const explorer = getExplorer(meta);
+      if (explorer.connection.queryEngine !== "gremlin") {
+        throw new Error(
+          "The Tree View is only supported on Gremlin connections",
+        );
+      }
+
+      const response = await explorer.rawQuery(
+        { query: notionTreePathToRootQuery(vertexId) },
+        { signal },
+      );
+
+      const idsFromVertexToRoot = response.results
+        .filter(
+          (entity): entity is ResultVertex => entity.entityType === "vertex",
+        )
+        .map(vertex => vertex.id);
+      return idsFromVertexToRoot.toReversed();
     },
   });
 }

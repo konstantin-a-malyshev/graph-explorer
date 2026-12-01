@@ -13,6 +13,12 @@ import {
   selectedVertexTypeAtom,
 } from "@/modules/SearchSidebar/useKeywordSearch";
 import {
+  notionTreeExpandedIdsAtom,
+  notionTreeRevealRequestAtom,
+  treeSelectedVertexIdAtom,
+} from "@/modules/TreeView/notionTreeState";
+import {
+  createRandomVertexId,
   createTestableEdge,
   createTestableVertex,
   DbState,
@@ -41,6 +47,21 @@ import {
 import useResetState from "./useResetState";
 
 describe("useResetState", () => {
+  test("should reset the Tree View state", () => {
+    const { result } = renderHookWithState(() => useResetState());
+    const store = getAppStore();
+    const vertexId = createRandomVertexId();
+    store.set(notionTreeExpandedIdsAtom, new Set([vertexId]));
+    store.set(treeSelectedVertexIdAtom, vertexId);
+    store.set(notionTreeRevealRequestAtom, { vertexId, ancestorIds: [] });
+
+    act(() => result.current());
+
+    expect(store.get(notionTreeExpandedIdsAtom).size).toBe(0);
+    expect(store.get(treeSelectedVertexIdAtom)).toBeNull();
+    expect(store.get(notionTreeRevealRequestAtom)).toBeNull();
+  });
+
   test("should reset all node atoms", () => {
     const state = new DbState();
     const vertex = createTestableVertex();

@@ -15,6 +15,7 @@ import { FakeExplorer } from "@/utils/testing";
 import {
   compareNotionTreeVertices,
   notionGroupChildrenTreeQuery,
+  notionTreePathQuery,
   rootNotionGroupsTreeQuery,
 } from "./notionTreeQueries";
 
@@ -208,5 +209,69 @@ describe("compareNotionTreeVertices", () => {
     const b = createVertex({ id: "b", types: ["notion"] });
 
     expect([b, a].toSorted(compareNotionTreeVertices)).toEqual([a, b]);
+  });
+});
+
+describe("notionTreePathQuery", () => {
+  it("returns the ids from the root group down to the vertex", async () => {
+    const explorer = gremlinExplorer();
+    const rawQuerySpy = vi
+      .spyOn(explorer as Explorer, "rawQuery")
+      .mockResolvedValue({
+        results: [
+          createResultVertex({ id: "notion-1", types: ["notion"] }),
+          createResultVertex({ id: "subgroup", types: ["notionGroup"] }),
+          createResultVertex({ id: "root", types: ["notionGroup"] }),
+        ],
+        rawResponse: null,
+      });
+
+    const result = await createQueryClient().fetchQuery(
+      notionTreePathQuery(createVertexId("notion-1")),
+    );
+
+    expect(result).toEqual(["root", "subgroup", "notion-1"]);
+    expect(rawQuerySpy.mock.calls[0][0].query).toContain('g.V("notion-1")');
+  });
+
+  it("returns an empty path when no root group contains the vertex", async () => {
+    const explorer = gremlinExplorer();
+    vi.spyOn(explorer as Explorer, "rawQuery").mockResolvedValue({
+      results: [],
+      rawResponse: null,
+    });
+
+    const result = await createQueryClient().fetchQuery(
+      notionTreePathQuery(createVertexId("orphan")),
+    );
+
+    expect(result).toEqual([]);
+  });
+
+  it("does not add anything to the graph canvas", async () => {
+    const explorer = gremlinExplorer();
+    getAppStore().set(nodesAtom, toNodeMap([]));
+    vi.spyOn(explorer as Explorer, "rawQuery").mockResolvedValue({
+      results: [createResultVertex({ id: "root", types: ["notionGroup"] })],
+      rawResponse: null,
+    });
+
+    await createQueryClient().fetchQuery(
+      notionTreePathQuery(createVertexId("root")),
+    );
+
+    expect(getAppStore().get(nodesAtom).size).toBe(0);
+  });
+
+  it("fails on non-Gremlin connections", async () => {
+    const explorer = new FakeExplorer();
+    explorer.connection = { ...explorer.connection, queryEngine: "sparql" };
+    getAppStore().set(explorerForTestingAtom, explorer);
+
+    await expect(
+      createQueryClient().fetchQuery(
+        notionTreePathQuery(createVertexId("notion-1")),
+      ),
+    ).rejects.toThrow(/only supported on Gremlin/);
   });
 });

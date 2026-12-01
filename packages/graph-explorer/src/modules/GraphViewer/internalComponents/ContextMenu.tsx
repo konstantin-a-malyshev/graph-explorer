@@ -3,6 +3,7 @@ import {
   CircleSlash2,
   FullscreenIcon,
   ImageDownIcon,
+  ListTreeIcon,
   MinusCircleIcon,
   RefreshCwIcon,
   ZoomInIcon,
@@ -21,6 +22,7 @@ import {
   type SidebarItems,
   useDisplayEdgeInCanvas,
   useDisplayVertex,
+  useQueryEngine,
   userLayoutAtom,
   type VertexId,
 } from "@/core";
@@ -35,6 +37,8 @@ import {
 import { useDefaultNeighborExpansionLimit } from "@/hooks/useExpandNode";
 import { useOpenEdgeStyleDialog } from "@/modules/EdgesStyling";
 import { useOpenNodeStyleDialog } from "@/modules/NodesStyling";
+import { isNotionOrNotionGroup } from "@/modules/TreeView/notionTreeVertex";
+import { useRevealVertexInTree } from "@/modules/TreeView/useRevealVertexInTree";
 
 import { useGraphSelection } from "../useGraphSelection";
 import {
@@ -100,6 +104,12 @@ function SingleVertexMenu({ vertexId }: { vertexId: VertexId }) {
   const { onCenterVertex, onFitVertexToCanvas } = useGraphGlobalActions();
   const { expandNode } = useExpandNode();
   const defaultNeighborExpansionLimit = useDefaultNeighborExpansionLimit();
+  const queryEngine = useQueryEngine();
+  const revealVertexInTree = useRevealVertexInTree();
+
+  // The Tree View only exists for Gremlin and only lists notions and groups.
+  const canShowInTree =
+    queryEngine === "gremlin" && isNotionOrNotionGroup(vertex.original);
 
   const handleCenter = () => onCenterVertex(vertexId);
   const handleFit = () => onFitVertexToCanvas(vertexId);
@@ -121,6 +131,8 @@ function SingleVertexMenu({ vertexId }: { vertexId: VertexId }) {
     removeFromGraph({ vertices: [vertexId], edges: [] });
 
   const handleOpenStyle = () => openNodeStyleDialog(vertex.primaryType);
+
+  const handleShowInTree = () => void revealVertexInTree(vertexId);
 
   return (
     <ContextMenuContent>
@@ -156,6 +168,12 @@ function SingleVertexMenu({ vertexId }: { vertexId: VertexId }) {
         <ExpandGraphIcon />
         Show expand panel
       </ContextMenuItem>
+      {canShowInTree && (
+        <ContextMenuItem onClick={handleShowInTree}>
+          <ListTreeIcon />
+          Show in tree
+        </ContextMenuItem>
+      )}
       <ContextMenuItem onClick={handleOpenStyle}>
         <StylingIcon />
         Customize {t("node").toLowerCase()} style

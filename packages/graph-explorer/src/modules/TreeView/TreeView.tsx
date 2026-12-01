@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useAtomValue } from "jotai";
+import { useAtom, useAtomValue } from "jotai";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -10,7 +10,9 @@ import {
 import {
   createContext,
   type CSSProperties,
+  type RefObject,
   useContext,
+  useEffect,
   useRef,
   useState,
 } from "react";
@@ -39,9 +41,17 @@ import {
   type VertexId,
 } from "@/core";
 import { useMoveIntoGroup } from "@/hooks";
+import { useAutoOpenDetailsSidebar } from "@/modules/GraphViewer/useAutoOpenDetailsSidebar";
 import { useGraphSelection } from "@/modules/GraphViewer/useGraphSelection";
 import { cn, LABELS } from "@/utils";
 
+import {
+  isSameTreeRow,
+  notionTreeExpandedIdsAtom,
+  notionTreeRevealRequestAtom,
+  type NotionTreeRowLocation,
+  treeSelectedVertexIdAtom,
+} from "./notionTreeState";
 import { isNotionGroup } from "./notionTreeVertex";
 import { setTreeVertexDragData } from "./treeVertexDragData";
 
@@ -60,7 +70,16 @@ type DraggedTreeVertex = {
 type NotionTreeInteractions = {
   isExpanded: (vertexId: VertexId) => boolean;
   toggleExpanded: (vertexId: VertexId) => void;
-  isOnCanvas: (vertexId: VertexId) => boolean;
+  /**
+   * Whether the row is highlighted: it was selected in the tree, or it is
+   * selected on the graph.
+   */
+  isSelected: (vertexId: VertexId) => boolean;
+  /**
+   * Selects the vertex in the tree so the details panel shows it, and on the
+   * graph too when it is there. Never adds the vertex to the graph.
+   */
+  select: (vertexId: VertexId) => void;
   /** The group row currently hovered as a valid drop target. */
   dropTargetGroupId: VertexId | null;
   setDropTargetGroupId: (groupId: VertexId | null) => void;
@@ -166,8 +185,13 @@ function NotionTree() {
 function useNotionTreeInteractions(): NotionTreeInteractions {
   const canvasVertices = useAtomValue(nodesAtom);
   const { moveIntoGroup } = useMoveIntoGroup();
+  const { graphSelection, replaceGraphSelection } = useGraphSelection();
+  const [treeSelectedVertexId, setTreeSelectedVertexId] = useAtom(
+    treeSelectedVertexIdAtom,
+  );
+  const autoOpenDetails = useAutoOpenDetailsSidebar();
 
-  const [expandedIds, setExpandedIds] = useState<Set<VertexId>>(new Set());
+  const [expandedIds, setExpandedIds] = useAtom(notionTreeExpandedIdsAtom);
   const draggedRef = useRef<DraggedTreeVertex | null>(null);
   const [dropTargetGroupId, setDropTargetGroupId] = useState<VertexId | null>(
     null,
@@ -196,10 +220,25 @@ function useNotionTreeInteractions(): NotionTreeInteractions {
     return !isAlreadyInGroup && !wouldCreateCycle;
   };
 
+  const isOnCanvas = (vertexId: VertexId) => canvasVertices.has(vertexId);
+
+  const select = (vertexId: VertexId) => {
+    replaceGraphSelection({
+      vertices: isOnCanvas(vertexId) ? [vertexId] : [],
+      disableSideEffects: true,
+    });
+    // Set after the graph selection, which clears the tree selection.
+    setTreeSelectedVertexId(vertexId);
+    autoOpenDetails();
+  };
+
   return {
     isExpanded: vertexId => expandedIds.has(vertexId),
     toggleExpanded,
-    isOnCanvas: vertexId => canvasVertices.has(vertexId),
+    isSelected: vertexId =>
+      treeSelectedVertexId === vertexId ||
+      (isOnCanvas(vertexId) && graphSelection.isVertexSelected(vertexId)),
+    select,
     dropTargetGroupId,
     setDropTargetGroupId,
     onDragStart: dragged => {
@@ -237,8 +276,8 @@ type TreeRowProps = {
 
 function TreeRow({ vertex, ancestorIds, isReference = false }: TreeRowProps) {
   const tree = useNotionTree();
-  const { graphSelection, replaceGraphSelection } = useGraphSelection();
   const display = useDisplayVertexFromVertex(vertex);
+  const rowRef = useRef<HTMLDivElement>(null);
 
   const vertexId = vertex.id;
   const depth = ancestorIds.length;
@@ -249,8 +288,7 @@ function TreeRow({ vertex, ancestorIds, isReference = false }: TreeRowProps) {
   const isCyclic = ancestorIds.includes(vertexId);
   const canExpand = isGroup && !isReference && !isCyclic;
   const isExpanded = canExpand && tree.isExpanded(vertexId);
-  const isOnCanvas = tree.isOnCanvas(vertexId);
-  const isSelected = isOnCanvas && graphSelection.isVertexSelected(vertexId);
+  const isSelected = tree.isSelected(vertexId);
   const isActiveDropTarget =
     isDropTarget && tree.dropTargetGroupId === vertexId;
 
@@ -259,17 +297,21 @@ function TreeRow({ vertex, ancestorIds, isReference = false }: TreeRowProps) {
       ? display.displayName
       : display.displayId;
 
-  // Clicking only selects vertices that the user already added to the graph;
-  // the tree never adds anything to the graph by itself.
-  const selectOnCanvas = () => {
-    if (isOnCanvas) {
-      replaceGraphSelection({ vertices: [vertexId] });
-    }
-  };
+  useScrollIntoViewWhenRevealed(
+    rowRef,
+    { vertexId, ancestorIds },
+    // A vertex can also be referenced by its parent; reveal the contained row.
+    !isReference,
+  );
 
   return (
-    <li role="treeitem" aria-expanded={canExpand ? isExpanded : undefined}>
+    <li
+      role="treeitem"
+      aria-expanded={canExpand ? isExpanded : undefined}
+      aria-selected={isSelected}
+    >
       <div
+        ref={rowRef}
         className={cn(
           "hover:bg-primary-subtle-hover flex cursor-grab items-start gap-1 rounded text-sm",
           isSelected && "bg-brand-100 dark:bg-brand-900",
@@ -349,7 +391,7 @@ function TreeRow({ vertex, ancestorIds, isReference = false }: TreeRowProps) {
         />
         <button
           type="button"
-          onClick={selectOnCanvas}
+          onClick={() => tree.select(vertexId)}
           onDoubleClick={
             canExpand ? () => tree.toggleExpanded(vertexId) : undefined
           }
@@ -369,6 +411,33 @@ function TreeRow({ vertex, ancestorIds, isReference = false }: TreeRowProps) {
       )}
     </li>
   );
+}
+
+/**
+ * Scrolls the row into view when it is the one the app asked the tree to
+ * reveal. The row may render only after its ancestors finished loading, so the
+ * request waits until then.
+ */
+function useScrollIntoViewWhenRevealed(
+  rowRef: RefObject<HTMLElement | null>,
+  location: NotionTreeRowLocation,
+  canBeRevealed: boolean,
+) {
+  const [revealRequest, setRevealRequest] = useAtom(
+    notionTreeRevealRequestAtom,
+  );
+  const isRevealRequested =
+    canBeRevealed &&
+    revealRequest != null &&
+    isSameTreeRow(revealRequest, location);
+
+  useEffect(() => {
+    if (!isRevealRequested) {
+      return;
+    }
+    rowRef.current?.scrollIntoView({ block: "center" });
+    setRevealRequest(null);
+  }, [isRevealRequested, rowRef, setRevealRequest]);
 }
 
 function TreeRowChildren({

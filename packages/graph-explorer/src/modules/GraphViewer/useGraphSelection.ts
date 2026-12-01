@@ -1,4 +1,4 @@
-import { useAtom } from "jotai";
+import { useAtom, useSetAtom } from "jotai";
 
 import {
   type EdgeId,
@@ -6,6 +6,7 @@ import {
   nodesSelectedIdsAtom,
   type VertexId,
 } from "@/core";
+import { treeSelectedVertexIdAtom } from "@/modules/TreeView/notionTreeState";
 
 import { useAutoOpenDetailsSidebar } from "./useAutoOpenDetailsSidebar";
 
@@ -68,6 +69,7 @@ export type GraphSelection = ReturnType<typeof createGraphSelection>;
 export function useGraphSelection() {
   const [selectedVertices, setSelectedVertices] = useAtom(nodesSelectedIdsAtom);
   const [selectedEdges, setSelectedEdges] = useAtom(edgesSelectedIdsAtom);
+  const setTreeSelectedVertexId = useSetAtom(treeSelectedVertexIdAtom);
 
   const autoOpenDetails = useAutoOpenDetailsSidebar();
 
@@ -82,7 +84,8 @@ export function useGraphSelection() {
     /**
      * Replaces the graph selection state.
      *
-     * Replaces the current selection with the provided vertices and edges.
+     * Replaces the current selection with the provided vertices and edges,
+     * and clears the Tree View selection.
      * When exactly one entity (vertex or edge) is selected, automatically
      * opens the details sidebar unless `disableSideEffects` is true.
      *
@@ -134,6 +137,8 @@ export function useGraphSelection() {
 
       setSelectedVertices(nodeIds);
       setSelectedEdges(edgeIds);
+      // The graph selection now drives the details panel instead of the tree.
+      setTreeSelectedVertexId(null);
 
       const onlyOneEntitySelected = nodeIds.size + edgeIds.size === 1;
 

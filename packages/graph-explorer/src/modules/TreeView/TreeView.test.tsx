@@ -1,9 +1,11 @@
+import type { ReactNode } from "react";
+
 // @vitest-environment happy-dom
 import { QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "jotai";
-import { describe, expect, test, vi } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 
 import type { Explorer } from "@/connector";
 
@@ -19,7 +21,9 @@ import {
   nodesSelectedIdsAtom,
   toEdgeMap,
   toNodeMap,
+  userLayoutAtom,
   type Vertex,
+  type VertexId,
 } from "@/core";
 import { createQueryClient } from "@/core/queryClient";
 import {
@@ -29,11 +33,13 @@ import {
   fireDragEvent,
 } from "@/utils/testing";
 
+import { treeSelectedVertexIdAtom } from "./notionTreeState";
 import {
   getTreeVertexDragData,
   TREE_VERTEX_DRAG_TYPE,
 } from "./treeVertexDragData";
 import TreeView from "./TreeView";
+import { useRevealVertexInTree } from "./useRevealVertexInTree";
 
 function group(id: string, caption = id) {
   return createVertex({ id, types: ["notionGroup"], attributes: { caption } });
@@ -107,6 +113,15 @@ class FakeNotionDatabase {
   }
 
   private answer(query: string) {
+    const pathToRootMatch = /g\.V\("([^"]+)"\)\s*\.until\(/.exec(query);
+    if (pathToRootMatch) {
+      const [, vertexId] = pathToRootMatch;
+      return Promise.resolve({
+        results: this.pathToRoot(vertexId).map(toResultVertex),
+        rawResponse: null,
+      });
+    }
+
     if (query.includes("(root)")) {
       const roots = this.explorer.vertices.filter(vertex =>
         String(vertex.attributes.caption ?? "").includes("(root)"),
@@ -164,11 +179,32 @@ class FakeNotionDatabase {
 
     return Promise.reject(new Error(`Unexpected query: ${query}`));
   }
+
+  /** The vertices from the given one up to its root group, or none. */
+  private pathToRoot(vertexId: string): Vertex[] {
+    const path: Vertex[] = [];
+    let currentId: string | undefined = vertexId;
+    while (currentId != null) {
+      const current = this.explorer.vertices.find(
+        vertex => String(vertex.id) === currentId,
+      );
+      if (current == null) {
+        return [];
+      }
+      path.push(current);
+      if (String(current.attributes.caption ?? "").includes("(root)")) {
+        return path;
+      }
+      currentId = this.parentIdByChildId.get(currentId);
+    }
+    return [];
+  }
 }
 
 function renderTreeView(
   database: FakeNotionDatabase,
   setup?: (store: AppStore) => void,
+  besideTree?: ReactNode,
 ) {
   const store = getAppStore();
   const dbState = new DbState(database.explorer);
@@ -191,12 +227,35 @@ function renderTreeView(
       <Provider store={store}>
         <TooltipProvider>
           <TreeView />
+          {besideTree}
         </TooltipProvider>
       </Provider>
     </QueryClientProvider>,
   );
 
   return { store, ...result };
+}
+
+/** Stands in for another part of the app asking the tree to reveal a vertex. */
+function RevealInTreeButton({ vertexId }: { vertexId: VertexId }) {
+  const revealVertexInTree = useRevealVertexInTree();
+  return (
+    <button type="button" onClick={() => void revealVertexInTree(vertexId)}>
+      Reveal in tree
+    </button>
+  );
+}
+
+function treeItemOf(label: string) {
+  return screen.getByText(label).closest('[role="treeitem"]') as HTMLElement;
+}
+
+function mockScrollIntoView() {
+  const scrollIntoView = vi
+    .spyOn(Element.prototype, "scrollIntoView")
+    .mockImplementation(() => {});
+  onTestFinished(() => scrollIntoView.mockRestore());
+  return scrollIntoView;
 }
 
 function expandButtonOf(label: string) {
@@ -373,6 +432,138 @@ describe("TreeView", () => {
 
     expect(store.get(nodesSelectedIdsAtom).size).toBe(0);
     expect(store.get(nodesAtom).size).toBe(0);
+  });
+
+  test("selects a vertex that is not on the graph in the tree only", async () => {
+    const user = userEvent.setup();
+    const root = rootGroup("root-1");
+    const database = new FakeNotionDatabase([root]).install();
+
+    const { store } = renderTreeView(database);
+
+    await user.click(await screen.findByText("root-1"));
+
+    expect(store.get(treeSelectedVertexIdAtom)).toBe(root.id);
+    expect(treeItemOf("root-1")).toHaveAttribute("aria-selected", "true");
+    expect(store.get(nodesSelectedIdsAtom).size).toBe(0);
+  });
+
+  test("selects a vertex in the tree and on the graph when it is on the graph", async () => {
+    const user = userEvent.setup();
+    const root = rootGroup("root-1");
+    const database = new FakeNotionDatabase([root]).install();
+
+    const { store } = renderTreeView(database, s => {
+      s.set(nodesAtom, toNodeMap([root]));
+    });
+
+    await user.click(await screen.findByText("root-1"));
+
+    expect(store.get(treeSelectedVertexIdAtom)).toBe(root.id);
+    expect(store.get(nodesSelectedIdsAtom)).toEqual(new Set([root.id]));
+  });
+
+  test("replaces the previous graph selection when a row is selected", async () => {
+    const user = userEvent.setup();
+    const root = rootGroup("root-1");
+    const onGraph = notion("on-graph");
+    const database = new FakeNotionDatabase([root, onGraph]).install();
+
+    const { store } = renderTreeView(database, s => {
+      s.set(nodesAtom, toNodeMap([onGraph]));
+      s.set(nodesSelectedIdsAtom, new Set([onGraph.id]));
+    });
+
+    await user.click(await screen.findByText("root-1"));
+
+    expect(store.get(nodesSelectedIdsAtom).size).toBe(0);
+    expect(store.get(treeSelectedVertexIdAtom)).toBe(root.id);
+  });
+
+  test("opens the details panel when a row is selected", async () => {
+    const user = userEvent.setup();
+    const root = rootGroup("root-1");
+    const database = new FakeNotionDatabase([root]).install();
+
+    const { store } = renderTreeView(database, s => {
+      s.set(userLayoutAtom, prev => ({
+        ...prev,
+        activeSidebarItem: null,
+        detailsAutoOpenOnSelection: true,
+      }));
+    });
+
+    await user.click(await screen.findByText("root-1"));
+
+    expect(store.get(userLayoutAtom).activeSidebarItem).toBe("details");
+  });
+
+  test("highlights the row of a vertex selected on the graph", async () => {
+    const root = rootGroup("root-1");
+    const database = new FakeNotionDatabase([root]).install();
+
+    renderTreeView(database, s => {
+      s.set(nodesAtom, toNodeMap([root]));
+      s.set(nodesSelectedIdsAtom, new Set([root.id]));
+    });
+
+    await screen.findByText("root-1");
+
+    expect(treeItemOf("root-1")).toHaveAttribute("aria-selected", "true");
+  });
+
+  test("reveals a nested notion by expanding its groups, selecting it and scrolling to it", async () => {
+    const user = userEvent.setup();
+    const scrollIntoView = mockScrollIntoView();
+    const root = rootGroup("root-1");
+    const subgroup = group("subgroup-1");
+    const leaf = notion("notion-1");
+    const database = new FakeNotionDatabase(
+      [root, subgroup, leaf],
+      [
+        [root, subgroup],
+        [subgroup, leaf],
+      ],
+    ).install();
+
+    renderTreeView(
+      database,
+      undefined,
+      <RevealInTreeButton vertexId={leaf.id} />,
+    );
+    await screen.findByText("root-1");
+
+    await user.click(screen.getByRole("button", { name: "Reveal in tree" }));
+
+    expect(await screen.findByText("notion-1")).toBeVisible();
+    expect(treeItemOf("notion-1")).toHaveAttribute("aria-selected", "true");
+    await waitFor(() => expect(scrollIntoView).toHaveBeenCalledTimes(1));
+    expect(scrollIntoView.mock.contexts[0]).toBe(
+      treeItemOf("notion-1").firstElementChild,
+    );
+  });
+
+  test("keeps the reveal request until the row has loaded", async () => {
+    const user = userEvent.setup();
+    const scrollIntoView = mockScrollIntoView();
+    const root = rootGroup("root-1");
+    const leaf = notion("notion-1");
+    const database = new FakeNotionDatabase(
+      [root, leaf],
+      [[root, leaf]],
+    ).install();
+
+    renderTreeView(
+      database,
+      undefined,
+      <RevealInTreeButton vertexId={leaf.id} />,
+    );
+
+    // Asked before the tree has even loaded its roots.
+    await user.click(screen.getByRole("button", { name: "Reveal in tree" }));
+
+    expect(await screen.findByText("notion-1")).toBeVisible();
+    await waitFor(() => expect(scrollIntoView).toHaveBeenCalledTimes(1));
   });
 
   test("puts the vertex id on the drag data so it can be dropped on the graph", async () => {

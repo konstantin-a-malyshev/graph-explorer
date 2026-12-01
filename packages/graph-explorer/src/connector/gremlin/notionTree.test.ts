@@ -5,6 +5,7 @@ import { createVertexId } from "@/core";
 import {
   notionGroupChildrenQuery,
   notionGroupReferencesQuery,
+  notionTreePathToRootQuery,
   rootNotionGroupsQuery,
 } from "./notionTree";
 
@@ -51,5 +52,36 @@ describe("notionGroupReferencesQuery", () => {
     expect(query).toContain('.out("refersTo")');
     expect(query).not.toContain(".hasLabel(");
     expect(query).toContain(".dedup()");
+  });
+});
+
+describe("notionTreePathToRootQuery", () => {
+  test("walks up incoming contains edges through notion groups", () => {
+    const query = notionTreePathToRootQuery(createVertexId("notion-1"));
+
+    expect(query).toContain('g.V("notion-1")');
+    expect(query).toContain('__.in("contains")');
+    expect(query).toContain('.hasLabel("notionGroup")');
+    expect(query).toContain(".simplePath()");
+  });
+
+  test("stops at a root notion group, checking the start vertex first", () => {
+    const query = notionTreePathToRootQuery(createVertexId("notion-1"));
+
+    expect(query).toMatch(
+      /\.until\(\s*__\.has\("type", "notionGroup"\)\s*\.has\("caption", containing\("\(root\)"\)\)\s*\)\s*\.repeat\(/,
+    );
+  });
+
+  test("returns the vertices of a single path", () => {
+    const query = notionTreePathToRootQuery(createVertexId("notion-1"));
+
+    expect(query).toMatch(/\.limit\(1\)\s*\.path\(\)\s*\.unfold\(\)$/);
+  });
+
+  test("uses the L suffix for numeric ids", () => {
+    const query = notionTreePathToRootQuery(createVertexId(42));
+
+    expect(query).toContain("g.V(42L)");
   });
 });

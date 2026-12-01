@@ -70,3 +70,26 @@ export function notionGroupReferencesQuery(groupId: VertexId): string {
       .dedup()
   `;
 }
+
+/**
+ * Builds a Gremlin traversal returning the vertices on one `contains` path
+ * from the given vertex up to a root notion group, starting with the vertex
+ * itself and ending with the root. Returns nothing when no root contains it.
+ */
+export function notionTreePathToRootQuery(vertexId: VertexId): string {
+  return query`
+    g.V(${idParam(vertexId)})
+      .until(
+        __.has("${TYPE_PROPERTY}", "${NOTION_GROUP_LABEL}")
+          .has("${CAPTION_PROPERTY}", containing("${ROOT_CAPTION_MARKER}"))
+      )
+      .repeat(
+        __.in("${CONTAINS_LABEL}")
+          .hasLabel("${NOTION_GROUP_LABEL}")
+          .simplePath()
+      )
+      .limit(1)
+      .path()
+      .unfold()
+  `;
+}

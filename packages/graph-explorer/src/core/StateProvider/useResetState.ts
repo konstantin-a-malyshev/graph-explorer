@@ -10,6 +10,11 @@ import {
   selectedAttributeAtom,
   selectedVertexTypeAtom,
 } from "@/modules/SearchSidebar/useKeywordSearch";
+import {
+  notionTreeExpandedIdsAtom,
+  notionTreeRevealRequestAtom,
+  treeSelectedVertexIdAtom,
+} from "@/modules/TreeView/notionTreeState";
 import { logger } from "@/utils";
 
 import {
@@ -67,6 +72,11 @@ export default function useResetState() {
         // Query editor
         set(selectedTabAtom, RESET);
         set(queryTextAtom, RESET);
+
+        // Tree View
+        set(notionTreeExpandedIdsAtom, RESET);
+        set(treeSelectedVertexIdAtom, RESET);
+        set(notionTreeRevealRequestAtom, RESET);
 
         // Previous session
         set(isRestorePreviousSessionAvailableAtom, RESET);

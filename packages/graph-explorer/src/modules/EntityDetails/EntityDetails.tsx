@@ -1,4 +1,4 @@
-import { useAtom } from "jotai";
+import { useAtom, useAtomValue } from "jotai";
 
 import {
   AutoFitLeftIcon,
@@ -17,11 +17,13 @@ import {
   useSelectedDisplayEdges,
   useSelectedDisplayVertices,
 } from "@/core";
+import { treeSelectedVertexIdAtom } from "@/modules/TreeView/notionTreeState";
 
 import { SidebarCloseButton } from "../SidebarCloseButton";
 import EdgeDetail from "./EdgeDetail";
 import { EntitiesRefreshButton } from "./EntitiesRefreshButton";
 import NodeDetail from "./NodeDetail";
+import TreeSelectedNodeDetail from "./TreeSelectedNodeDetail";
 
 function EntityDetails() {
   const [userLayout, setUserLayout] = useAtom(userLayoutAtom);
@@ -29,6 +31,8 @@ function EntityDetails() {
   const selectedNode = selectedNodes[0];
   const selectedEdges = useSelectedDisplayEdges();
   const selectedEdge = selectedEdges[0];
+  // Selecting on the graph clears the tree selection, so both never compete.
+  const treeSelectedVertexId = useAtomValue(treeSelectedVertexIdAtom);
 
   const isEmptySelection = selectedNodes.length + selectedEdges.length === 0;
   const isMultiSelection = selectedNodes.length + selectedEdges.length > 1;
@@ -61,7 +65,10 @@ function EntityDetails() {
         </PanelHeaderActions>
       </PanelHeader>
       <PanelContent>
-        {isEmptySelection && (
+        {isEmptySelection && treeSelectedVertexId != null && (
+          <TreeSelectedNodeDetail vertexId={treeSelectedVertexId} />
+        )}
+        {isEmptySelection && treeSelectedVertexId == null && (
           <PanelEmptyState
             icon={<GraphIcon />}
             title="Empty Selection"

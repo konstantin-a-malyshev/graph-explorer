@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 
+import { getAppStore } from "@/core";
+import { treeSelectedVertexIdAtom } from "@/modules/TreeView/notionTreeState";
 import { renderHookWithState } from "@/utils/testing";
 import { createRandomEdgeId, createRandomVertexId } from "@/utils/testing";
 
@@ -302,5 +304,19 @@ describe("useGraphSelection", () => {
     expect(result.current.graphSelection.isEdgeSelected(unselectedEdgeId)).toBe(
       false,
     );
+  });
+
+  test("clears the Tree View selection", () => {
+    const { result } = renderHookWithState(() => useGraphSelection());
+    getAppStore().set(treeSelectedVertexIdAtom, createRandomVertexId());
+
+    act(() =>
+      result.current.replaceGraphSelection({
+        vertices: [createRandomVertexId()],
+        disableSideEffects: true,
+      }),
+    );
+
+    expect(getAppStore().get(treeSelectedVertexIdAtom)).toBeNull();
   });
 });
